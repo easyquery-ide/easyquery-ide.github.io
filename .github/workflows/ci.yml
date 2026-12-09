@@ -68,11 +68,11 @@ jobs:
       - run: docker compose up --build --detach
       - name: Verify frontend and API readiness
         run: |
-          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+          curl --fail --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \
             http://127.0.0.1:8000/readyz
-          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+          curl --fail --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \
             http://127.0.0.1:5173/readyz
-          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+          curl --fail --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \
             http://127.0.0.1:5173/
       - name: Stop services and remove disposable volumes
         if: always()

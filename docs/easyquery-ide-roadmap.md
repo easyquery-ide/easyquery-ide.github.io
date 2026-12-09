@@ -71,7 +71,7 @@ Default for all unclaimed items: **Owner:** Unassigned; **issue/PR:** None yet.
 - [x] A development-only [frontend](../frontend/src/App.tsx), [API](../backend/src/easyquery/api.py), PostgreSQL worker, dependency locks, local checks and [CI configuration](../.github/workflows/ci.yml) exist. The frontend remains a skeleton.
 - [x] Backend lint, formatting, typing and tests and frontend lint/build passed locally. The API and frontend responded on loopback.
 - [x] Frontend lint/build passed inside the Node 24 Compose image; local Compose started the API, worker, metadata database, source database and frontend, and readiness plus same-origin proxy checks passed. A Compose smoke job is configured in CI.
-- [ ] Validate documented checks from a clean checkout and run the project's approved hosted CI. The current workflow and skeleton are uncommitted; existing successful GitHub Pages runs do not validate them. Add frontend test checks when frontend behavior warrants them.
+- [ ] Validate documented checks from a clean checkout and confirm hosted CI after the readiness-retry adjustment. The first hosted run passed backend and frontend jobs but exposed a transient frontend connection reset during Compose startup; all readiness curls now retry transient errors, and the same Compose smoke passed locally. Add frontend test checks when frontend behavior warrants them.
 
 ### M0-05 — Local topology · In progress
 
@@ -139,7 +139,7 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04's skeleton and loc
 - [ ] Add captured-result export and cleanup scheduling, and test snapshot restore/backup behavior.
 - [x] Unit and isolated PostgreSQL tests cover byte/row caps, encryption context, owner-only paging, lease loss, quota exhaustion and expiry cleanup.
 
-**Review evidence (2026-12-09):** backend Ruff lint/format, source mypy and **209 tests** passed with isolated PostgreSQL. The database bootstrap and packaged grants/migrations were verified in a separate disposable PostgreSQL database and built wheel. Frontend lint/build passed in the Node 24 Compose image; hosted CI and clean-checkout validation remain unverified. Neither M0 nor M1 is complete.
+**Review evidence (2026-12-09):** backend Ruff lint/format, source mypy and **211 tests** passed with isolated PostgreSQL. The database bootstrap and packaged grants/migrations were verified in a separate disposable PostgreSQL database and built wheel. Frontend lint/build passed in the Node 24 Compose image; hosted CI and clean-checkout validation remain unverified. Neither M0 nor M1 is complete.
 
 ## M2 — PostgreSQL, BigQuery and IDE
 
