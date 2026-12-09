@@ -66,22 +66,23 @@ Default for all unclaimed items: **Owner:** Unassigned; **issue/PR:** None yet.
 - [x] The [provenance record](./odn-provenance.md) identifies the extracted OIDC verifier, SQL policy and their tests, their source revision, modifications and upstream license.
 - [ ] Review third-party dependencies and assets; record each further extraction and applicable notices. Complete this item only when the process is in place and all adopted material is accounted for.
 
-### M0-04 — Project skeleton and quality checks · In progress
+### M0-04 — Project skeleton and quality checks · Complete
 
 - [x] A development-only [frontend](../frontend/src/App.tsx), [API](../backend/src/easyquery/api.py), PostgreSQL worker, dependency locks, local checks and [CI configuration](../.github/workflows/ci.yml) exist. The frontend remains a skeleton.
 - [x] Backend lint, formatting, typing and tests and frontend lint/build passed locally. The API and frontend responded on loopback.
 - [x] Frontend lint/build passed inside the Node 24 Compose image; local Compose started the API, worker, metadata database, source database and frontend, and readiness plus same-origin proxy checks passed. A Compose smoke job is configured in CI.
-- [ ] Validate documented checks from a clean checkout and confirm hosted CI after the readiness-retry adjustment. The first hosted run passed backend and frontend jobs but exposed a transient frontend connection reset during Compose startup; all readiness curls now retry transient errors, and the same Compose smoke passed locally. Add frontend test checks when frontend behavior warrants them.
+- [x] Validate from a clean checkout in [hosted CI](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48428716890): backend, frontend and local-Compose jobs all pass. The first run exposed a transient frontend connection reset; readiness checks now retry transient errors. Non-blocking GitHub Actions runtime deprecation annotations remain to review; add frontend behavior tests when the UI implements behavior.
 
 ### M0-05 — Local topology · In progress
 
 - [x] The [deployment checklist](./deployment/local-and-self-hosted.md) and README document the local Compose topology and startup flow.
 - [x] Implement and document Compose services for the API, worker, separate metadata and sample PostgreSQL databases, private result storage and frontend. Local smoke tests verified role bootstrap, readiness, the frontend/API proxy, TLS-verified read-only sample queries and write rejection; the same topology has a CI smoke job.
-- [ ] Verify startup, shutdown and database separation from a clean checkout/hosted CI. The skeleton is not a self-hostable IDE.
+- [x] Verify clean-checkout startup, readiness and teardown in hosted Compose CI; local smoke tests separately verify metadata/source databases, TLS-verified read-only source queries and write rejection.
+- [ ] Extend the development topology and guide into a clean-machine, production-grade self-hosting workflow. The current skeleton is not a production-ready IDE.
 
 ## M1 — Multi-user platform and query foundations
 
-Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04's skeleton and local checks are present but clean-checkout and hosted CI validation remain pending. ODN reuse and the project license were authorized; third-party rights and provenance review remain open.
+Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hosted CI now passes; remaining M0/M1 work includes open-source notices/contact confirmation, production identity/KMS operations, deployment wiring and reliability evidence. ODN reuse and the project license were authorized; third-party rights and provenance review remain open.
 
 ### M1-01 — Identity and organizations · In progress
 
@@ -139,7 +140,7 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04's skeleton and loc
 - [ ] Add captured-result export and cleanup scheduling, and test snapshot restore/backup behavior.
 - [x] Unit and isolated PostgreSQL tests cover byte/row caps, encryption context, owner-only paging, lease loss, quota exhaustion and expiry cleanup.
 
-**Review evidence (2026-12-09):** backend Ruff lint/format, source mypy and **211 tests** passed with isolated PostgreSQL. The database bootstrap and packaged grants/migrations were verified in a separate disposable PostgreSQL database and built wheel. Frontend lint/build passed in the Node 24 Compose image; hosted CI and clean-checkout validation remain unverified. Neither M0 nor M1 is complete.
+**Review evidence (2026-12-09):** backend Ruff lint/format, source mypy and **211 tests** passed with isolated PostgreSQL. The database bootstrap and packaged grants/migrations were verified in a separate disposable PostgreSQL database and built wheel. Frontend lint/build passed in the Node 24 Compose image; hosted CI's backend, frontend and Compose jobs passed from a clean checkout. Neither M0 nor M1 is complete.
 
 ## M2 — PostgreSQL, BigQuery and IDE
 
@@ -218,3 +219,4 @@ These are candidates, not v1 commitments. Create issues and add acceptance crite
 | 2026-12-09 | Added Apache-2.0 metadata to the Python distribution and recorded an initial dependency/asset license inventory. | The installed Python dependency set includes LGPL-3.0-only Psycopg and MPL-2.0 packages; the frontend lock reports Apache-2.0, BSD-3-Clause, ISC, MIT and MPL-2.0. No common image/font assets were found in `frontend/`. Required distribution notices and legal review remain open; the inventory is recorded in [governance](./open-source-governance.md). |
 | 2026-12-09 | Added atomic, lease-generation-fenced renewal for active query and queue leases; the worker cancellation monitor renews while execution is active and stops work if renewal is lost. | The security-definer renewal function checks active membership and updates both lease records together; application-grant integration tests keep execution limited to the worker role. Backend lint, format, mypy, lock check, wheel build, Compose config and all **207 tests** passed; active-renewal and cancellation/timeout paths are integration-tested. Production identity/KMS, hosted CI, BigQuery, further crash/recovery tests and the usable IDE remain open. |
 | 2026-12-09 | Added Google Cloud KMS envelope wrapping for per-secret data keys using ADC, plus provider configuration, operator guidance and explicit worker handling for KMS outages. | Fake-KMS unit tests verify AAD binding, key wrapping, data-key-only requests and explicit provider failures; PostgreSQL integration tests verify result-encryption failure is surfaced without terminating the worker. Source mypy and all **211 backend tests** passed with PostgreSQL enabled. No live GCP project/workload identity test has been run; provider-specific identity onboarding, hosted CI, license notices, conduct-contact confirmation, further crash/recovery tests and the usable IDE remain open. |
+| 2026-12-09 | Published the M0/M1 foundation and fixed a transient frontend startup reset exposed by the first hosted CI run. | The follow-up [hosted CI run](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48428716890) passed backend tests, frontend lint/build and clean-checkout Compose startup/readiness/teardown. M0-04 is complete; dependency notices, conduct-contact verification, production identity/KMS, deployment readiness, further recovery tests and a usable IDE remain open, so neither M0 nor M1 is complete. |
