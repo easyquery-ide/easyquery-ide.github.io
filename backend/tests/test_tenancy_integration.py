@@ -10,7 +10,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -987,12 +987,15 @@ def test_postgres_worker_renews_active_execution_lease(
     ).fetchone() == (False,)
 
 
-@pytest.mark.parametrize("kms_unavailable", [False, True])
+@pytest.mark.parametrize(
+    "kms_failure",
+    ["none", "connection-secret", "result-encryption"],
+)
 def test_postgres_worker_executes_and_publishes_bounded_results(
     database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    kms_unavailable: bool,
+    kms_failure: Literal["none", "connection-secret", "result-encryption"],
 ) -> None:
     owner, app, _ = database
     tenant_id, user_id, connection_id, job_id = (uuid4() for _ in range(4))
@@ -1052,6 +1055,17 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
     monkeypatch.setenv("EASYQUERY_ACTIVE_SECRET_KEY_ID", "worker-key")
     configured_secret_keys.cache_clear()
 
+    class UnavailableSecretKey(LocalKeyEncryptionKey):
+        def decrypt(self, secret: EncryptedSecret, context: SecretContext) -> bytes:
+            raise SecretKeyProviderError("Google Cloud KMS decrypt operation failed")
+
+    if kms_failure == "connection-secret":
+
+        def unavailable_secret_keys() -> tuple[dict[str, LocalKeyEncryptionKey], str]:
+            return {"worker-key": UnavailableSecretKey("worker-key", key)}, "worker-key"
+
+        monkeypatch.setattr("easyquery.worker.configured_secret_keys", unavailable_secret_keys)
+
     class FakeSource:
         def __enter__(self) -> Self:
             return self
@@ -1088,7 +1102,11 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         def encrypt(self, plaintext: bytes, context: SecretContext) -> EncryptedSecret:
             raise SecretKeyProviderError("Google Cloud KMS encrypt operation failed")
 
-    result_key = UnavailableResultKey("worker-key", key) if kms_unavailable else encryption_key
+    result_key = (
+        UnavailableResultKey("worker-key", key)
+        if kms_failure == "result-encryption"
+        else encryption_key
+    )
     store = FileResultStore(
         tmp_path / "worker-results",
         {"worker-key": result_key},
@@ -1101,7 +1119,14 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         "SELECT status, error_code FROM easyquery.query_jobs WHERE id = %s",
         (job_id,),
     ).fetchone()
-    if kms_unavailable:
+    if kms_failure == "connection-secret":
+        assert job == ("failed", "connection_secret_unavailable")
+        assert connect_args == []
+        assert owner.execute(
+            "SELECT count(*) FROM easyquery.result_snapshots WHERE job_id = %s",
+            (job_id,),
+        ).fetchone() == (0,)
+    elif kms_failure == "result-encryption":
         assert job == ("failed", "result_encryption_unavailable")
         assert owner.execute(
             "SELECT count(*) FROM easyquery.result_snapshots WHERE job_id = %s",
@@ -1115,8 +1140,11 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         ).fetchone()
         assert snapshot is not None
         assert store.read(snapshot[0], tenant_id, user_id, job_id).find(b"[101]") >= 0
-    assert connect_args[0]["password"] == "source-password"
-    assert connect_args[0]["host"] == "db.example"
+    if kms_failure == "connection-secret":
+        assert connect_args == []
+    else:
+        assert connect_args[0]["password"] == "source-password"
+        assert connect_args[0]["host"] == "db.example"
     assert owner.execute(
         "SELECT active_jobs FROM easyquery.tenant_usage WHERE tenant_id = %s",
         (tenant_id,),
