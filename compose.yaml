@@ -1,0 +1,184 @@
+name: easyquery-ide-local
+
+services:
+  metadata-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run bash scripts/dev-env.sh first}
+      POSTGRES_DB: easyquery
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - metadata-data:/var/lib/postgresql/data
+    networks:
+      - metadata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d easyquery"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["easyquery-bootstrap-database"]
+    environment:
+      EASYQUERY_PROVISIONING_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_API_DATABASE_PASSWORD: ${EASYQUERY_API_DATABASE_PASSWORD:?Generate .env}
+      EASYQUERY_WORKER_DATABASE_PASSWORD: ${EASYQUERY_WORKER_DATABASE_PASSWORD:?Generate .env}
+      EASYQUERY_QUEUE_DATABASE_PASSWORD: ${EASYQUERY_QUEUE_DATABASE_PASSWORD:?Generate .env}
+      EASYQUERY_PROVISIONER_DATABASE_PASSWORD: ${EASYQUERY_PROVISIONER_DATABASE_PASSWORD:?Generate .env}
+      EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD: ${EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD:?Generate .env}
+      EASYQUERY_MIGRATIONS_DATABASE_PASSWORD: ${EASYQUERY_MIGRATIONS_DATABASE_PASSWORD:?Generate .env}
+    depends_on:
+      metadata-db:
+        condition: service_healthy
+    networks:
+      - metadata
+    restart: "no"
+
+  sample-source:
+    build:
+      context: .
+      dockerfile: backend/docker/sample-source.Dockerfile
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${EASYQUERY_SAMPLE_POSTGRES_PASSWORD:?Generate .env}
+      POSTGRES_DB: easyquery_sample
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      EASYQUERY_SAMPLE_SOURCE_PASSWORD: ${EASYQUERY_SAMPLE_SOURCE_PASSWORD:?Generate .env}
+    volumes:
+      - sample-source-data:/var/lib/postgresql/data
+      - sample-source-certs:/var/lib/postgresql/certs
+      - sample-source-ca:/var/lib/postgresql/public-ca
+    networks:
+      - source
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d easyquery_sample"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      EASYQUERY_DATABASE_URL: postgresql://easyquery_api:${EASYQUERY_API_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Generate .env}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Generate .env}
+      EASYQUERY_PUBLIC_ORIGIN: ${EASYQUERY_PUBLIC_ORIGIN:-http://127.0.0.1:5173}
+      EASYQUERY_OIDC_ISSUERS: ${EASYQUERY_OIDC_ISSUERS:-}
+      EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: sample-source:5432
+      EASYQUERY_ALLOWED_DATABASE_CIDRS: 172.16.0.0/12
+    volumes:
+      - result-data:/var/lib/easyquery/results
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      sample-source:
+        condition: service_healthy
+    networks:
+      - edge
+      - metadata
+      - source
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "easyquery.worker"]
+    environment:
+      EASYQUERY_DATABASE_URL: postgresql://easyquery_worker:${EASYQUERY_WORKER_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_QUEUE_DATABASE_URL: postgresql://easyquery_worker_queue:${EASYQUERY_QUEUE_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Generate .env}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Generate .env}
+      EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: sample-source:5432
+      EASYQUERY_ALLOWED_DATABASE_CIDRS: 172.16.0.0/12
+      PGSSLROOTCERT: /run/easyquery/source-ca/ca.crt
+    volumes:
+      - result-data:/var/lib/easyquery/results
+      - sample-source-ca:/run/easyquery/source-ca:ro
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      sample-source:
+        condition: service_healthy
+    networks:
+      - metadata
+      - source
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      VITE_API_PROXY_TARGET: http://api:8000
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+
+  cleanup-results:
+    profiles: ["maintenance"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["easyquery-cleanup-results"]
+    environment:
+      EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL: postgresql://easyquery_result_maintenance:${EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Generate .env}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Generate .env}
+    volumes:
+      - result-data:/var/lib/easyquery/results
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks:
+      - metadata
+
+  provision-member:
+    profiles: ["operator"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    entrypoint: ["easyquery-provision-member"]
+    environment:
+      EASYQUERY_PROVISIONING_DATABASE_URL: postgresql://easyquery_provisioner:${EASYQUERY_PROVISIONER_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks:
+      - metadata
+
+networks:
+  edge:
+  metadata:
+    internal: true
+  source:
+    internal: true
+
+volumes:
+  metadata-data:
+  result-data:
+  sample-source-data:
+  sample-source-certs:
+  sample-source-ca:

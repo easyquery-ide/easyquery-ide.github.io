@@ -1,10 +1,10 @@
 # EasyQuery IDE development roadmap
 
 - **Last reviewed:** 2026-12-09
-- **Current stage:** planning; implementation has not started
+- **Current stage:** M0 and M1 foundations in progress
 - **Next release:** v1, multi-user, read-only SQL IDE with PostgreSQL and BigQuery
 
-This is the living development plan for EasyQuery IDE. The [architecture](./arch/easyquery-ide-architecture.md) describes the design and security boundaries; this document tracks delivery. See also the [deployment guide](./deployment/local-and-self-hosted.md) and [open-source governance recommendation](./open-source-governance.md).
+This is the living development plan for EasyQuery IDE. The [architecture](./arch/easyquery-ide-architecture.md) describes the design and security boundaries; this document tracks delivery. See also the [deployment guide](./deployment/local-and-self-hosted.md) and [open-source governance](./open-source-governance.md).
 
 ## How to maintain this roadmap
 
@@ -13,26 +13,30 @@ This is the living development plan for EasyQuery IDE. The [architecture](./arch
 - With each relevant change, update its status, owner, issue/PR link, blockers and evidence in the same PR when practical. If tracking changes separately, link the follow-up issue. Use `Unassigned` and `None yet` until real assignments and links exist.
 - Add material completion, scope and release decisions to the progress log with a date. Keep past entries; correct mistakes with a new entry. Update the review date when the roadmap is reviewed.
 - Items may run in parallel when their prerequisites permit. Check the release gates before labeling a release ready. A skipped or unavailable test is a recorded limitation, not a pass.
-- This file tracks public project work; do not include credentials, customer data or sensitive vulnerability details. Report security issues privately using the project's eventual security process.
+- This file tracks public project work; do not include credentials, customer data or sensitive vulnerability details. Report security issues privately using the [security process](../SECURITY.md).
 
 ## Current snapshot
 
 | Area | Status | Evidence / next action |
 | --- | --- | --- |
 | Product and architecture | Done for initial planning | [Architecture](./arch/easyquery-ide-architecture.md) documents the proposed design and agreed product direction. |
-| Local and self-hosted guidance | Done for initial planning; implementation guide planned | [Deployment checklist](./deployment/local-and-self-hosted.md) explicitly contains no runnable installation commands yet. |
-| Open-source governance | Recommendation documented; adoption planned | [Governance recommendation](./open-source-governance.md); owner approval and rights checks remain open. |
-| Application, connectors, authentication and AI | Not implemented | Complete the v1 milestones below; no EasyQuery feature or test has been released yet. |
-| Owners, issues and release date | Not assigned | Establish maintainers and create issues; no dates or estimates are committed. |
+| Local and self-hosted guidance | In progress | A local [Compose stack](./deployment/local-and-self-hosted.md#local-development-with-compose) is implemented and smoke-tested; production self-hosting, identity onboarding, backups and operations remain open. |
+| Open-source governance | In progress | Apache-2.0, OneMuse as copyright owner and the initial maintainer were approved; [private vulnerability reporting](../SECURITY.md) is enabled. An initial dependency/asset inventory is recorded in [governance](./open-source-governance.md); distribution notices and LGPL/MPL review remain. |
+| Application skeleton | In progress | Development frontend, API and worker entry points, dependency locks and CI checks exist; the UI is not a usable IDE and deployment automation is missing. |
+| M1 backend foundations | In progress | Bearer and browser OIDC authentication, tenant/resource APIs, encrypted connection profiles, SQL-policy submission, durable jobs, PostgreSQL execution, renewable execution leases, Google Cloud KMS key wrapping, encrypted result snapshots and least-privilege member/role bootstrap are implemented; live KMS validation, production identity configuration, deployment wiring and complete crash/recovery testing remain. |
+| Connectors and AI | In progress | Bounded read-only PostgreSQL worker execution is implemented. BigQuery execution, the editor and configurable AI are still required; no EasyQuery feature has been released. |
+| Owners, issues and release date | Partly assigned | The initial maintainer is named; item owners and issues remain unassigned, and no dates or estimates are committed. |
 
 **Agreed scope:** v1 is read-only, supports both PostgreSQL and BigQuery, and includes multi-user/tenant isolation, managed and self-hosted deployment, and optional ODN-style AI. Controlled writes and transactions are targeted for the next release and require their own security design.
+
+**Extraction rule:** reuse ODN's SQL workbench implementation and behavior wherever applicable; change it only when its existing design or code conflicts with EasyQuery's IDE goals or required security boundaries. Track source and modifications in the [provenance record](./odn-provenance.md), and verify behavior with the relevant ODN tests.
 
 ## Milestones and dependencies
 
 | Milestone | Outcome | Prerequisites | Status |
 | --- | --- | --- | --- |
-| M0: Open-source foundation | Rights, contribution process and reproducible application skeleton | None | Planned |
-| M1: Multi-user platform | Identity, tenancy, credentials and safe query job infrastructure | M0 skeleton; rights approval before extracting ODN code | Planned |
+| M0: Open-source foundation | Rights, contribution process and reproducible application skeleton | None | In progress |
+| M1: Multi-user platform | Identity, tenancy, credentials and safe query job infrastructure | M0 skeleton; rights approval before extracting ODN code | In progress |
 | M2: Read-only IDE | Both connectors, editor, explorer and result lifecycle | M1 security and job foundations | Planned |
 | M3: AI-assisted work | Configurable providers, chat and inline SQL proposals | M1 security; M2 editor and authorized metadata | Planned |
 | M4: v1 release | Verified managed and self-hosted multi-user deployment | M0–M3 and all v1 release gates | Planned |
@@ -44,23 +48,98 @@ These are delivery dependencies, not calendar commitments. Development of indepe
 
 Default for all unclaimed items: **Owner:** Unassigned; **issue/PR:** None yet.
 
-- **M0-01 — Rights and licensing** — Planned. Identify the copyright owner and verify authority to publish and extract ODN code; approve the recommended Apache-2.0 license or document another approved choice. **Done when:** approvals and applicable rights are recorded and the approved `LICENSE` and notices are present.
-- **M0-02 — Community and security process** — Planned. Establish maintainers, contribution/review rules, code of conduct, release process and private vulnerability reporting. **Done when:** contributors can find the published policies and a working private reporting contact.
-- **M0-03 — Extraction provenance** — Planned. Create a record of source repository, commit, paths, licenses, notices and modifications for each adopted component; review third-party assets and dependencies. **Done when:** the process is in place and all copied code has documented provenance. No ODN code is copied before rights approval.
-- **M0-04 — Project skeleton and quality checks** — Planned. Create frontend and backend skeletons, a worker entry point, formatting/type-check/test commands, and CI using approved project infrastructure. **Done when:** a clean checkout runs documented checks without ODN or production credentials.
-- **M0-05 — Local topology** — Planned. Provide Compose services for the application, worker, metadata database, private result store and isolated sample PostgreSQL source. **Done when:** a clean-machine smoke test starts and stops the stack with documented commands, separate metadata/source databases and no checked-in secrets.
+### M0-01 — Rights and licensing · In progress
+
+- [x] The user confirmed EasyQuery and ODN are the same team and that ODN reuse is permitted; the [ODN license](../licenses/odn-Apache-2.0.txt) is retained.
+- [x] OneMuse was identified as the copyright owner for original work and [Apache-2.0](../LICENSE) was adopted for the project.
+- [x] Add Apache-2.0 package metadata, record pinned dependency/assets in the [governance inventory](./open-source-governance.md), and obtain project-owner approval for the inventoried dependency distribution.
+- [ ] Include and verify applicable license texts/notices with redistributed dependency artifacts, including LGPL-3.0-only Psycopg and MPL-2.0 packages.
+
+### M0-02 — Community and security process · In progress
+
+- [x] A [governance recommendation](./open-source-governance.md) describes a proposed process.
+- [x] The initial maintainer, [contribution and release process](../CONTRIBUTING.md), [code of conduct](../CODE_OF_CONDUCT.md), and [security reporting process](../SECURITY.md) are documented; GitHub private vulnerability reporting was enabled and verified.
+- [ ] Verify the supplied conduct-reporting contact is operational and publish the policies with the repository changes. The files are currently uncommitted.
+
+### M0-03 — Extraction provenance · In progress
+
+- [x] The [provenance record](./odn-provenance.md) identifies the extracted OIDC verifier, SQL policy and their tests, their source revision, modifications and upstream license.
+- [ ] Review third-party dependencies and assets; record each further extraction and applicable notices. Complete this item only when the process is in place and all adopted material is accounted for.
+
+### M0-04 — Project skeleton and quality checks · In progress
+
+- [x] A development-only [frontend](../frontend/src/App.tsx), [API](../backend/src/easyquery/api.py), PostgreSQL worker, dependency locks, local checks and [CI configuration](../.github/workflows/ci.yml) exist. The frontend remains a skeleton.
+- [x] Backend lint, formatting, typing and tests and frontend lint/build passed locally. The API and frontend responded on loopback.
+- [x] Frontend lint/build passed inside the Node 24 Compose image; local Compose started the API, worker, metadata database, source database and frontend, and readiness plus same-origin proxy checks passed. A Compose smoke job is configured in CI.
+- [ ] Validate documented checks from a clean checkout and run the project's approved hosted CI. The current workflow and skeleton are uncommitted; existing successful GitHub Pages runs do not validate them. Add frontend test checks when frontend behavior warrants them.
+
+### M0-05 — Local topology · In progress
+
+- [x] The [deployment checklist](./deployment/local-and-self-hosted.md) and README document the local Compose topology and startup flow.
+- [x] Implement and document Compose services for the API, worker, separate metadata and sample PostgreSQL databases, private result storage and frontend. Local smoke tests verified role bootstrap, readiness, the frontend/API proxy, TLS-verified read-only sample queries and write rejection; the same topology has a CI smoke job.
+- [ ] Verify startup, shutdown and database separation from a clean checkout/hosted CI. The skeleton is not a self-hostable IDE.
 
 ## M1 — Multi-user platform and query foundations
 
-Default: **Owner:** Unassigned; **issue/PR:** None yet. M1 can begin after M0-04; ODN extraction additionally requires M0-01 and M0-03.
+Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04's skeleton and local checks are present but clean-checkout and hosted CI validation remain pending. ODN reuse and the project license were authorized; third-party rights and provenance review remain open.
 
-- **M1-01 — Identity and organizations** — Planned. Implement OIDC login, secure sessions, organization membership, admin/member roles and a production-safe bootstrap. **Done when:** invalid sessions and unauthorized organization switches are rejected; the development bypass cannot run in production.
-- **M1-02 — Tenant and resource authorization** — Planned. Protect connections, grants, jobs, results, saved SQL and model settings; enforce PostgreSQL RLS with a restricted role. **Done when:** cross-tenant/cross-user tests, connection-grant revocation and pooled-connection context-reset tests pass.
-- **M1-03 — Connection profiles and secrets** — Planned. Implement scoped profiles, write-only user-entered credentials with envelope encryption, secret-manager references and workload identity. **Done when:** isolation, rotation, deletion, missing-key and redaction tests pass; plaintext and ciphertext are never returned by public APIs.
-- **M1-04 — Network and quota controls** — Planned. Restrict approved database/model destinations, DNS and redirects; apply user/tenant request, concurrency, storage and execution limits. **Done when:** blocked destinations and over-quota requests fail safely, with allowed private databases still reachable.
-- **M1-05 — SQL policy** — Planned. Implement dialect-aware, fail-closed, single-statement read-only validation and authorized object scope; use least-privilege source identities as a separate control. **Done when:** representative write, multi-statement, parser-failure and side-effect tests are rejected and read-only queries pass for both supported dialects.
-- **M1-06 — Jobs and workers** — Planned. Implement idempotent submission, bounded workers, tenant-scoped claims, lease fencing, cancellation routing and durable pre-submission state. **Done when:** duplicate submissions, lease loss, cancellation/completion races and uncertain database outcomes are tested without automatically rerunning an uncertain query.
-- **M1-07 — Results and retention** — Planned. Persist encrypted, bounded snapshots with typed columns, authorized paging/export, quotas and TTL cleanup. **Done when:** paging and export use the same snapshot, limits and truncation are visible, and unauthorized access and cleanup failures are tested.
+### M1-01 — Identity and organizations · In progress
+
+- [x] ODN's [OIDC verifier](../backend/src/easyquery/identity/oidc.py) and [token tests](../backend/tests/identity/test_oidc.py) were adapted, including signature, issuer, audience and expiry checks.
+- [x] Trusted issuer configuration, bearer-token authentication, stable internal user IDs, organization discovery, membership provisioning and membership checks are wired into backend APIs.
+- [x] Implement browser OIDC login/logout with PKCE, one-time state, nonce validation, hashed server-side sessions, secure cookies and cookie-mutation Origin checks. Integration tests cover the callback, replay rejection, session lookup, logout and CSRF rejection.
+- [x] The member-provisioning CLI uses a scoped security-definer function and a non-BYPASSRLS role; integration coverage verifies provisioning works while direct table inserts are denied.
+- [x] Document and test the local operator bootstrap, member provisioning, and restricted database role workflow.
+- [ ] Configure a production identity provider and document/test session expiry and revocation operations. No production login provider or deployment bootstrap is configured.
+
+### M1-02 — Tenant and resource authorization · In progress
+
+- [x] The [RLS migrations](../backend/src/easyquery/migrations/0001_tenancy.sql) and [transaction context](../backend/src/easyquery/tenancy.py) cover organizations, memberships, saved queries, connections, grants, jobs, usage and private result metadata. PostgreSQL tests cover cross-tenant/user access, revocation, role safety and pooled context reset.
+- [x] A packaged [migration runner](../backend/src/easyquery/migrate.py) applies checksum-verified migrations atomically under an advisory lock; integration tests cover rollback, idempotency and history changes.
+- [x] Authenticated API routes use active membership checks; tenant-owned connections, jobs and result snapshots are isolated and connection-grant revocation is tested.
+- [x] Add an idempotent database bootstrap command that creates least-privilege API, worker, queue, provisioner, migration and result-maintenance roles, runs migrations as the restricted migration role, then applies the packaged grants.
+- [x] Restrict the provisioner to a security-definer member-bootstrap function instead of direct table access; tests verify the role can provision through the function without RLS bypass.
+- [ ] Add model-settings authorization when AI configuration is introduced and complete deployment wiring. Integration tests verify role flags, effective grants, restricted migration ownership, and an API-role login.
+
+### M1-03 — Connection profiles and secrets · In progress
+
+- [x] [Encryption primitives](../backend/src/easyquery/secrets.py) and [tests](../backend/tests/test_secrets.py) cover context binding, tampering and wrong keys.
+- [x] Tenant-authorized connection profile APIs store credentials using context-bound envelope encryption; responses never return secrets, and offline key rotation is implemented.
+- [x] Add Google Cloud KMS wrapping for per-secret data keys using ADC, authenticated context, and a bounded RPC timeout; unit tests verify the actual secret is never sent to KMS.
+- [x] Document CryptoKey IAM, workload identity, configuration, local ADC and key-version retention in the [deployment guide](./deployment/local-and-self-hosted.md#google-cloud-kms-key-wrapping).
+- [x] Map KMS API failures to explicit connection-secret or result-encryption job errors; worker integration tests verify result-encryption failure does not terminate the worker.
+- [ ] Provision a real CryptoKey/workload identity and run live integration, rotation and recovery tests; no GCP credentials or project are configured in this workspace.
+
+### M1-04 — Network and quota controls · In progress
+
+- [x] Adapted ODN's [destination approval](../backend/src/easyquery/egress.py) and [tests](../backend/tests/test_egress.py).
+- [x] PostgreSQL profile creation checks approved DNS endpoints/CIDRs. Query submission enforces idempotency, active-job and per-user request quotas; result snapshots enforce per-tenant storage quota.
+- [x] Enforce destination approval, DNS pinning, TLS hostname verification, read-only transactions, statement timeouts and bounded streaming in PostgreSQL execution; PostgreSQL worker integration tests exercise query execution and result publication.
+- [x] Add responsive cancellation, statement-timeout classification, expired-execution-lease reconciliation and active lease renewal. PostgreSQL integration tests verify no result publication and active-job quota release after cancellation/timeout, that uncertain expired work is not resubmitted, and that active jobs renew both fenced lease records.
+- [ ] Add BigQuery scan/billing caps and further worker crash/recovery tests. BigQuery execution belongs to M2.
+
+### M1-05 — SQL policy · In progress
+
+- [x] [ODN's policy](../backend/src/easyquery/policy/sql_policy.py) and [adversarial tests](../backend/tests/policy/test_sql_policy.py) were adapted for the same behavior, including PostgreSQL and BigQuery cases.
+- [x] Query submission applies the SQL policy and authorized connection object allowlists before queueing.
+- [x] Revalidate SQL policy at execution time before PostgreSQL SQL is submitted; parser policy alone is not treated as a database security boundary.
+- [ ] Validate BigQuery execution and policy integration with a real isolated project; BigQuery execution belongs to M2.
+
+### M1-06 — Jobs and workers · In progress
+
+- [x] Idempotent query submission, durable PostgreSQL queue claims, per-tenant/user limits, status/cancel APIs, lease-generation fencing, and explicit uncertain-outcome handling are implemented.
+- [x] Integrate the PostgreSQL adapter with lease-fenced submission, read-only streaming, explicit terminal errors and encrypted result publication. Isolated PostgreSQL tests verify live execution.
+- [x] Propagate user cancellation and statement timeouts to active PostgreSQL work; renew active query/queue leases and reconcile expired execution leases as unknown without automatic resubmission. Integration tests verify terminal status, no result publication, active-slot release and synchronized lease renewal.
+- [ ] Add BigQuery execution, retry policy and further crash/race tests. BigQuery execution belongs to M2.
+
+### M1-07 — Results and retention · In progress
+
+- [x] Encrypted, bounded filesystem snapshots, single-snapshot-per-job metadata, tenant quota accounting, authorized result paging, PostgreSQL worker publication and a TTL cleanup command are implemented.
+- [x] Provision the restricted result-maintenance role and grants for TTL cleanup; bootstrap integration tests verify its role attributes and effective privileges.
+- [ ] Add captured-result export and cleanup scheduling, and test snapshot restore/backup behavior.
+- [x] Unit and isolated PostgreSQL tests cover byte/row caps, encryption context, owner-only paging, lease loss, quota exhaustion and expiry cleanup.
+
+**Review evidence (2026-12-09):** backend Ruff lint/format, source mypy and **209 tests** passed with isolated PostgreSQL. The database bootstrap and packaged grants/migrations were verified in a separate disposable PostgreSQL database and built wheel. Frontend lint/build passed in the Node 24 Compose image; hosted CI and clean-checkout validation remain unverified. Neither M0 nor M1 is complete.
 
 ## M2 — PostgreSQL, BigQuery and IDE
 
@@ -127,3 +206,15 @@ These are candidates, not v1 commitments. Create issues and add acceptance crite
 | --- | --- | --- |
 | 2026-12-09 | Defined product direction and initial architecture; documented deployment and governance recommendations. | [Architecture](./arch/easyquery-ide-architecture.md), [deployment checklist](./deployment/local-and-self-hosted.md), [governance recommendation](./open-source-governance.md). Application implementation, licensing approval and runnable deployment remain open. |
 | 2026-12-09 | Created the living roadmap and initial release gates. | This document; all engineering tasks remain planned and unassigned. |
+| 2026-12-09 | Started M0-04 with a development-only frontend, API, worker entry point and CI configuration. | [Development instructions](../README.md#early-development). Local backend lint, formatting, type-check and health test passed with Python 3.12; frontend lint/build passed with Node 26; both development servers responded on loopback. Clean-checkout, Node 24 and hosted CI validation remain pending. No ODN code had yet been extracted. |
+| 2026-12-09 | Team confirmed ODN reuse; started M1 using ODN's OIDC verifier and SQL policy, plus initial tenant isolation and secret-encryption foundations. | [Provenance](./odn-provenance.md); 169 backend tests passed locally including isolated PostgreSQL RLS tests. No authenticated API, connection or query execution is implemented; M1 remains in progress. |
+| 2026-12-09 | Reviewed M0 and M1 against the current worktree and recorded completed and remaining work for each item. | Local backend checks: 166 passed, 3 database tests skipped; frontend lint/build passed. Neither milestone is complete; hosted CI and clean-checkout validation remain pending. |
+| 2026-12-09 | Added migration runner and ODN-derived destination approval; approved project governance and enabled private vulnerability reporting. | Backend: 179 tests passed with isolated PostgreSQL; see [provenance](./odn-provenance.md), [governance](./open-source-governance.md) and [security](../SECURITY.md). The egress guard is not integrated; rights review, published policies and complete platform workflows remain open. |
+| 2026-12-09 | Added authenticated tenant APIs, encrypted connection-secret lifecycle, SQL-policy query submission, durable lease-fenced job foundations, encrypted result storage/paging/TTL cleanup, and revoked-membership job reconciliation. | Backend Ruff, formatting, mypy, and 193 tests passed with isolated PostgreSQL; frontend lint/build passed. The worker still has no database adapter; browser login, transport-level egress enforcement, deployment role wiring, and M0 gates remain open. |
+| 2026-12-09 | Added browser OIDC login and logout, one-time PKCE state, nonce validation, secure server-side sessions, and a pinned-IP/TLS-verified PostgreSQL read-only worker with bounded snapshot publication. Added automated least-privilege role provisioning, restricted-role migrations, packaged grants and migration-test updates. | Backend Ruff and format checks, source mypy, lock verification, wheel resource checks, and 203 tests passed with the disposable PostgreSQL test database. Hosted CI, Node 24, production identity onboarding, cancellation/lease recovery, Compose, BigQuery and IDE remain open; neither M0 nor M1 is complete. |
+| 2026-12-09 | Added active PostgreSQL cancellation and timeout classification, reconciled expired execution leases without resubmitting uncertain queries, and fixed result-quota enforcement to inspect the returned row. | Backend Ruff, formatting, source mypy, lock verification, and 206 tests passed with isolated PostgreSQL. Cancellation tests verify no snapshot publication and active-job quota release; expired-lease recovery is covered. Lease renewal, production identity onboarding, Compose, BigQuery, hosted CI, Node 24 and the IDE remain open; neither M0 nor M1 is complete. |
+| 2026-12-09 | Added a local Compose development stack with isolated metadata/source databases, role bootstrap, private result volume, sample-source TLS and a frontend/API proxy. | `docker compose up --build` started all services; `/readyz` and the frontend proxy responded; the worker queried the sample source over verified TLS and its read-only role rejected DDL. Frontend lint/build passed in the Node 24 image. Clean-checkout/hosted CI, production identity, BigQuery, KMS/operations and a usable IDE remain open; neither M0 nor M1 is complete. |
+| 2026-12-09 | Replaced the provisioner's ineffective direct RLS-protected table grants with a scoped security-definer member-provisioning function and documented the local OIDC/member bootstrap path. | The restricted `easyquery_provisioner` role can provision through the function but cannot insert into organization tables directly. Migration/role integration tests and all 206 backend tests pass; Compose's operator command provisioned a local member. Production identity configuration and session-expiry/revocation operations remain open. |
+| 2026-12-09 | Added Apache-2.0 metadata to the Python distribution and recorded an initial dependency/asset license inventory. | The installed Python dependency set includes LGPL-3.0-only Psycopg and MPL-2.0 packages; the frontend lock reports Apache-2.0, BSD-3-Clause, ISC, MIT and MPL-2.0. No common image/font assets were found in `frontend/`. Required distribution notices and legal review remain open; the inventory is recorded in [governance](./open-source-governance.md). |
+| 2026-12-09 | Added atomic, lease-generation-fenced renewal for active query and queue leases; the worker cancellation monitor renews while execution is active and stops work if renewal is lost. | The security-definer renewal function checks active membership and updates both lease records together; application-grant integration tests keep execution limited to the worker role. Backend lint, format, mypy, lock check, wheel build, Compose config and all **207 tests** passed; active-renewal and cancellation/timeout paths are integration-tested. Production identity/KMS, hosted CI, BigQuery, further crash/recovery tests and the usable IDE remain open. |
+| 2026-12-09 | Added Google Cloud KMS envelope wrapping for per-secret data keys using ADC, plus provider configuration, operator guidance and explicit worker handling for KMS outages. | Fake-KMS unit tests verify AAD binding, key wrapping, data-key-only requests and explicit provider failures; PostgreSQL integration tests verify result-encryption failure is surfaced without terminating the worker. Source mypy and all **211 backend tests** passed with PostgreSQL enabled. No live GCP project/workload identity test has been run; provider-specific identity onboarding, hosted CI, license notices, conduct-contact confirmation, further crash/recovery tests and the usable IDE remain open. |

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: local_test_only
+          POSTGRES_DB: easyquery_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d easyquery_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      EASYQUERY_TEST_DATABASE_URL: postgresql://postgres:local_test_only@127.0.0.1:5432/easyquery_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  local-compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bash scripts/dev-env.sh
+      - run: docker compose up --build --detach
+      - name: Verify frontend and API readiness
+        run: |
+          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:8000/readyz
+          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:5173/readyz
+          curl --fail --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:5173/
+      - name: Stop services and remove disposable volumes
+        if: always()
+        run: docker compose down --volumes

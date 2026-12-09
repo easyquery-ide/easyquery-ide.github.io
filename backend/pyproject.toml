@@ -1,0 +1,47 @@
+[project]
+name = "easyquery-ide"
+version = "0.1.0"
+description = "EasyQuery Database IDE backend"
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "cryptography>=44,<47",
+    "fastapi>=0.115,<1",
+    "google-cloud-kms>=3.18,<4",
+    "httpx>=0.28,<1",
+    "psycopg[binary,pool]>=3.2,<4",
+    "pyjwt[crypto]>=2.10,<3",
+    "sqlglot==30.31.0",
+    "uvicorn[standard]>=0.32,<1",
+]
+
+[project.scripts]
+easyquery-provision-member = "easyquery.identity.provision:main"
+easyquery-bootstrap-database = "easyquery.db_roles:main"
+easyquery-rotate-secrets = "easyquery.rotate_secrets:main"
+easyquery-cleanup-results = "easyquery.result_service:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15,<2",
+    "pytest>=8,<10",
+    "ruff>=0.11,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/easyquery"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+strict = true

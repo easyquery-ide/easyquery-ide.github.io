@@ -1,6 +1,6 @@
 # Local and self-hosted deployment guide
 
-Status: **deployment design and operator checklist, not an installation guide**. EasyQuery IDE has not been implemented yet: container images, Compose files, configuration names, and startup commands do not exist. Do not use ODN commands or credentials as substitutes. This document defines what contributors must deliver for a reproducible installation.
+Status: **local development Compose stack implemented; not a self-hosting or production installation guide**. The [README](../../README.md#early-development) describes the local stack. The IDE, production identity onboarding, managed deployment and production operations do not exist yet. Do not use ODN commands or credentials as substitutes.
 
 See the [architecture](../arch/easyquery-ide-architecture.md) for tenant isolation, supported databases and security boundaries.
 
@@ -14,31 +14,160 @@ See the [architecture](../arch/easyquery-ide-architecture.md) for tenant isolati
 
 All modes support multiple users and organizations in the application model. A local development bypass is only a convenience for development, not evidence that authentication or isolation works in production.
 
-## Planned components
+## Local Compose components
 
-The initial Compose example should start:
+The local Compose stack starts:
 
 1. The browser frontend and API, served under one origin.
 2. One or more bounded query workers, using the same API contracts and tenant authorization rules.
 3. A dedicated PostgreSQL **metadata** database, with a restricted application role and row-level security. This is separate from any PostgreSQL database users query.
-4. Private result storage, either a compatible object store or the supported filesystem adapter, with a persistent volume and TTL cleanup.
-5. For local development only, an optional disposable sample PostgreSQL **source** database with a read-only test user.
+4. Private result storage. The current adapter is a persistent filesystem volume with encrypted snapshots and an operator-run TTL cleanup command; object-store support is not implemented.
+5. A disposable sample PostgreSQL **source** database with a read-only test user and local-CA TLS.
 6. An OIDC provider supplied by the operator; a mock provider may be used only for local testing.
 
-The managed deployment may use managed PostgreSQL, object storage, KMS and an external identity provider. Self-hosters may choose equivalent supported services. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
+The backend includes a Google Cloud KMS key-wrapping adapter, but the managed hosting platform, object store and production OIDC provider are not selected. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
 
-## Local development: intended workflow
+## Implemented backend capabilities and configuration
 
-Once the project provides the relevant artifacts:
+The current backend supports bearer-token verification and browser OIDC login
+with PKCE, one-time state, nonce validation, server-side hashed sessions,
+HttpOnly/Secure/SameSite cookies, logout, and origin checks for cookie-based
+mutations. Configure `EASYQUERY_PUBLIC_ORIGIN` to the exact HTTPS origin and
+`EASYQUERY_OIDC_ISSUERS` as a JSON object keyed by issuer. Each issuer entry
+contains `jwks_url`, `audience`, `authorization_endpoint`, `token_endpoint`,
+`client_id`, and `redirect_uri`; `client_secret` is optional for public clients.
+The callback URI must match the identity provider registration. HTTP endpoints
+are accepted only for loopback development.
 
-1. Install the documented runtime, package managers and a supported container engine. Clone the public repository and use the provided example configuration; never commit populated secret files.
-2. Start the development topology with the repository's future Compose instructions. It must create distinct metadata and sample source databases, apply migrations, and wait for readiness.
-3. Open the **documented loopback address**, sign in with the local test identity or explicitly enable the development-only bypass, and connect to the sample source using its read-only role.
-4. Browse its schema, run one read-only query, inspect paged results, try cancellation, and confirm writes are rejected by both application policy and the source role.
-5. Optionally connect an isolated BigQuery test project and enable an allowed AI provider. Both incur external usage and require separate credentials; neither is needed for the PostgreSQL-only local smoke test. Never use production data for development.
-6. Stop the services using the published instructions. Persistent metadata and result volumes require an explicit operator decision to retain or delete; deleting volumes destroys their data.
+PostgreSQL query execution is implemented in the worker. It pins connections to
+approved resolved addresses, verifies TLS using the configured hostname, sets
+read-only transactions and a statement timeout, streams bounded results, and
+publishes encrypted snapshots. Operators must provide `EASYQUERY_DATABASE_URL`
+for the API/worker application role, `EASYQUERY_QUEUE_DATABASE_URL` for the
+queue role, `EASYQUERY_RESULT_DIR`, `EASYQUERY_SECRET_KEY_PROVIDER`,
+`EASYQUERY_ACTIVE_SECRET_KEY_ID`, and either `EASYQUERY_SECRET_KEYS` for the
+local provider or `EASYQUERY_KMS_KEY_IDS` for Google Cloud KMS, plus the appropriate
+`EASYQUERY_ALLOWED_DATABASE_ENDPOINTS` / `EASYQUERY_ALLOWED_DATABASE_CIDRS`.
+Use least-privilege roles from
+[`application-grants.sql`](../../backend/src/easyquery/sql/application-grants.sql).
+`uv run --locked easyquery-bootstrap-database` creates service roles, applies
+packaged migrations as the restricted migration role, then applies these grants.
+It requires `EASYQUERY_PROVISIONING_DATABASE_URL` and password values for the six
+service roles via the `EASYQUERY_*_DATABASE_PASSWORD` environment settings; inject
+them from a secret manager and never commit them. The Compose stack uses this
+bootstrap only for its disposable local metadata database. These backend
+capabilities are not a complete or supported self-hosted deployment.
 
-Before calling local development ready, the project must publish exact commands, version requirements, configuration reference, startup URLs, migration and reset procedures, and a tested troubleshooting section. No guessed commands are provided here.
+## Current result-storage configuration
+
+The backend's filesystem adapter stores context-bound encrypted snapshots under
+`EASYQUERY_RESULT_DIR`. The directory must be private to the service account and
+persistent across restarts. The local Compose stack defaults
+`EASYQUERY_SECRET_KEY_PROVIDER` to `local`. The same key ring protects snapshots
+and encrypted connection credentials. The current snapshot limit is 16 MiB per
+result, and the metadata schema defaults each tenant's aggregate result-storage
+quota to 1 GiB.
+
+### Google Cloud KMS key wrapping
+
+Set `EASYQUERY_SECRET_KEY_PROVIDER=google-cloud-kms`,
+`EASYQUERY_KMS_KEY_IDS` to a JSON object mapping stable key IDs to full
+CryptoKey resource names, and `EASYQUERY_ACTIVE_SECRET_KEY_ID` to one of those
+IDs. For example:
+
+```sh
+EASYQUERY_SECRET_KEY_PROVIDER=google-cloud-kms
+EASYQUERY_KMS_KEY_IDS='{"prod-v1":"projects/PROJECT_ID/locations/LOCATION/keyRings/RING/cryptoKeys/KEY"}'
+EASYQUERY_ACTIVE_SECRET_KEY_ID=prod-v1
+```
+
+Use a symmetric `ENCRYPT_DECRYPT` CryptoKey. EasyQuery generates a fresh
+256-bit data-encryption key per secret, uses AES-256-GCM in the application to
+encrypt the secret, and asks KMS to wrap only that data key. Authenticated
+encryption context includes the tenant, owner, provider, purpose and key ID.
+KMS calls use Google Application Default Credentials (ADC); do not store
+service-account JSON keys in the application environment. Grant the API and
+worker workload identities `roles/cloudkms.cryptoKeyEncrypterDecrypter` on
+the specific CryptoKey. The secret-rotation command also needs this role.
+
+For local development with a Google identity, use
+[`gcloud auth application-default login`](https://cloud.google.com/docs/authentication/application-default-credentials).
+In production, use the platform's workload identity integration with ADC. Keep
+old CryptoKeys available in `EASYQUERY_KMS_KEY_IDS` until connection secrets
+have been rewrapped and result snapshots encrypted under them have expired or
+been removed. Rotating a CryptoKey's primary version does not require changing
+the key ID mapping; retain old key versions so existing ciphertext remains
+decryptable. See Google's [Cloud KMS roles](https://docs.cloud.google.com/kms/docs/reference/permissions-and-roles)
+and [Python client documentation](https://docs.cloud.google.com/python/docs/reference/cloudkms/latest).
+
+Run packaged migrations using a dedicated trusted migration role with `BYPASSRLS`;
+it owns a narrowly scoped security-definer function that reconciles jobs after
+membership revocation. Never use that role for API or worker runtime connections.
+
+Expired metadata and files are removed by
+`uv run --locked easyquery-cleanup-results`. The command requires
+`EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL`, `EASYQUERY_RESULT_DIR`, and the
+encryption-key settings above. Its dedicated database role must have `BYPASSRLS`
+but only the result-metadata and usage-counter grants listed in
+[`application-grants.sql`](../../backend/src/easyquery/sql/application-grants.sql); never use
+the API or worker role for cleanup. Schedule this command operationally. The
+local Compose stack includes a manual cleanup service profile; object storage,
+automatic scheduling, and a complete self-hosting guide remain unimplemented.
+
+## Local development with Compose
+
+From the repository root, generate local-only credentials and start the stack:
+
+```sh
+bash scripts/dev-env.sh
+docker compose up --build
+```
+
+The generator creates a mode-0600 `.env` file with fresh random local database
+passwords and an encryption key; it refuses to overwrite an existing file.
+Never reuse those values outside this disposable stack. The sample source
+accepts a read-only user and exposes `analytics.sample_sales`; its local CA is
+mounted read-only into the worker for `verify-full` TLS. Metadata, source and
+encrypted results use separate named volumes. Only frontend and API ports are
+published, bound to loopback.
+
+Open `http://127.0.0.1:5173`; API readiness is at
+`http://127.0.0.1:8000/readyz`. The frontend dev server proxies API, auth and
+health routes. OIDC is not configured by default. To use authenticated routes,
+register `http://127.0.0.1:5173/auth/oidc/callback` with the provider and set
+`EASYQUERY_OIDC_ISSUERS` in the ignored `.env` file. Its JSON value is keyed by
+the exact issuer and includes `jwks_url`, `audience`, `authorization_endpoint`,
+`token_endpoint`, `client_id`, and `redirect_uri`. Then provision the first
+organization member using the issuer and exact `sub` claim from that provider:
+
+```sh
+docker compose run --rm provision-member \
+  --tenant-id 11111111-1111-4111-8111-111111111111 \
+  --organization "Local EasyQuery" \
+  --issuer "https://issuer.example" \
+  --subject "provider-subject" \
+  --role admin
+```
+
+Keep the chosen tenant ID for subsequent members. The command uses the
+least-privilege provisioner role and a narrowly scoped database function; it
+does not grant that role direct table access or RLS bypass. Without OIDC and
+member provisioning, only health and readiness are available, so the stack is
+for development rather than a working IDE.
+
+Run `docker compose down` to stop services while retaining local data. Do not
+remove named volumes unless you intend to permanently delete the local metadata,
+sample database, TLS keys and encrypted result snapshots.
+
+This stack is a local development convenience, not an internet-facing
+deployment. It does not provide backups, automatic result cleanup, production
+OIDC, KMS, network-policy enforcement or high availability.
+
+## Host-run development
+
+Contributors may still run the API and frontend directly from the host as
+described in the [README](../../README.md#early-development). That workflow
+does not provision databases, credentials or identity.
 
 ## Self-hosting: operator checklist
 
