@@ -1,10 +1,10 @@
-# EasyQuery IDE: product and architecture
+# EasyQuery Database IDE: product and architecture
 
 Status: **proposed, not implemented** | Updated 2026-12-09
 
 ## 1. Product direction
 
-EasyQuery IDE is an open-source, browser-based SQL workspace for analysts and data engineers. Its differentiator is a compact, cloud-deployable IDE in which SQL editing, database exploration, and natural-language assistance operate on the same connection and query context.
+EasyQuery IDE is an open-source, browser-based SQL workspace for data analysts and data engineers. Its differentiator is a compact, cloud-deployable IDE in which SQL editing, database exploration, and natural-language assistance operate on the same connection and query context.
 
 The initial goal is **a credible everyday read-only SQL workspace**, not feature parity with DBeaver or DataGrip. Those products cover many engines, database administration, writes, transaction management, and mature editor tooling. Competing on all of those immediately would conflict with being lightweight. Earn the comparison through a fast edit-run-inspect loop, good cloud warehouse support, and trustworthy AI; expand database administration only after the core is reliable.
 
