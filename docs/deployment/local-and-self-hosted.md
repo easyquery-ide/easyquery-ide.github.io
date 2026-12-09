@@ -21,11 +21,13 @@ The local Compose stack starts:
 1. The browser frontend and API, served under one origin.
 2. One or more bounded query workers, using the same API contracts and tenant authorization rules.
 3. A dedicated PostgreSQL **metadata** database, with a restricted application role and row-level security. This is separate from any PostgreSQL database users query.
-4. Private result storage. The current adapter is a persistent filesystem volume with encrypted snapshots and an operator-run TTL cleanup command; object-store support is not implemented.
+4. Private result storage. Compose uses a persistent filesystem volume with encrypted snapshots and an operator-run TTL cleanup command. A Google Cloud Storage adapter is also implemented, but is not wired into Compose or live-cloud validated.
 5. A disposable sample PostgreSQL **source** database with a read-only test user and local-CA TLS.
 6. An OIDC provider supplied by the operator; a mock provider may be used only for local testing.
 
-The backend includes a Google Cloud KMS key-wrapping adapter, but the managed hosting platform, object store and production OIDC provider are not selected. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
+Google Cloud is the selected managed-hosting target. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
+
+The project owner reports that an A record for `ide.easyquery.ai` now points to the intended production host. This is DNS setup only: the production deployment target remains Google Cloud managed services, and DNS resolution, TLS, routing and service readiness have not been validated here.
 
 ## Implemented backend capabilities and configuration
 
@@ -44,10 +46,13 @@ approved resolved addresses, verifies TLS using the configured hostname, sets
 read-only transactions and a statement timeout, streams bounded results, and
 publishes encrypted snapshots. Operators must provide `EASYQUERY_DATABASE_URL`
 for the API/worker application role, `EASYQUERY_QUEUE_DATABASE_URL` for the
-queue role, `EASYQUERY_RESULT_DIR`, `EASYQUERY_SECRET_KEY_PROVIDER`,
+queue role, `EASYQUERY_SECRET_KEY_PROVIDER`,
 `EASYQUERY_ACTIVE_SECRET_KEY_ID`, and either `EASYQUERY_SECRET_KEYS` for the
 local provider or `EASYQUERY_KMS_KEY_IDS` for Google Cloud KMS, plus the appropriate
 `EASYQUERY_ALLOWED_DATABASE_ENDPOINTS` / `EASYQUERY_ALLOWED_DATABASE_CIDRS`.
+The default `EASYQUERY_RESULT_STORE_PROVIDER=filesystem` requires
+`EASYQUERY_RESULT_DIR`; `google-cloud-storage` instead requires
+`EASYQUERY_RESULT_BUCKET` and ADC.
 Use least-privilege roles from
 [`application-grants.sql`](../../backend/src/easyquery/sql/application-grants.sql).
 `uv run --locked easyquery-bootstrap-database` creates service roles, applies
@@ -60,13 +65,30 @@ capabilities are not a complete or supported self-hosted deployment.
 
 ## Current result-storage configuration
 
-The backend's filesystem adapter stores context-bound encrypted snapshots under
+The filesystem adapter stores context-bound encrypted snapshots under
 `EASYQUERY_RESULT_DIR`. The directory must be private to the service account and
-persistent across restarts. The local Compose stack defaults
+persistent across restarts. This is the default and is used by local Compose. The stack defaults
 `EASYQUERY_SECRET_KEY_PROVIDER` to `local`. The same key ring protects snapshots
 and encrypted connection credentials. The current snapshot limit is 16 MiB per
 result, and the metadata schema defaults each tenant's aggregate result-storage
 quota to 1 GiB.
+
+### Google Cloud Storage result adapter
+
+The backend can store encrypted snapshots in a Google Cloud Storage bucket.
+Configure `EASYQUERY_RESULT_STORE_PROVIDER=google-cloud-storage` and
+`EASYQUERY_RESULT_BUCKET` alongside the secret-key settings described below.
+The API, worker and cleanup workload identities need bucket-scoped permissions
+to create, read and delete objects. The adapter creates UUID-named objects
+without overwriting an existing object, pins each read to the generation whose
+metadata it inspected, and keeps the existing application-side authenticated
+encryption and tenant-bound context. It does not configure bucket lifecycle,
+retention, versioning, replication, backup or IAM for you.
+
+The adapter has fake-client unit coverage, but has not been tested against a
+live project. Validate workload identity, least-privilege bucket permissions,
+timeouts, retries, object lifecycle, deletion/retention, backup and recovery
+before selecting it for production. Local Compose remains on filesystem storage.
 
 ### Google Cloud KMS key wrapping
 
@@ -104,15 +126,17 @@ Run packaged migrations using a dedicated trusted migration role with `BYPASSRLS
 it owns a narrowly scoped security-definer function that reconciles jobs after
 membership revocation. Never use that role for API or worker runtime connections.
 
-Expired metadata and files are removed by
+Expired metadata and result objects are removed by
 `uv run --locked easyquery-cleanup-results`. The command requires
-`EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL`, `EASYQUERY_RESULT_DIR`, and the
+`EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL` and the configured result-store
+settings (`EASYQUERY_RESULT_DIR` for filesystem storage or
+`EASYQUERY_RESULT_BUCKET` plus ADC for Cloud Storage), as well as the
 encryption-key settings above. Its dedicated database role must have `BYPASSRLS`
 but only the result-metadata and usage-counter grants listed in
 [`application-grants.sql`](../../backend/src/easyquery/sql/application-grants.sql); never use
 the API or worker role for cleanup. Schedule this command operationally. The
-local Compose stack includes a manual cleanup service profile; object storage,
-automatic scheduling, and a complete self-hosting guide remain unimplemented.
+local Compose stack includes a manual cleanup service profile; automatic
+scheduling and a complete self-hosting guide remain unimplemented.
 
 ## Local development with Compose
 

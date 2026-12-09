@@ -9,7 +9,6 @@ import secrets
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from hashlib import sha256
-from pathlib import Path as FilePath
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -32,7 +31,7 @@ from easyquery.identity.auth import (
 )
 from easyquery.identity.oidc import InvalidToken, VerifiedToken
 from easyquery.policy import SqlPolicy
-from easyquery.results import FileResultStore
+from easyquery.results import ResultStore, ResultStoreError, configured_result_store
 from easyquery.secrets import (
     EncryptedSecret,
     SecretContext,
@@ -425,15 +424,14 @@ def _tenant_context(tenant_id: UUID, identity: VerifiedToken) -> TenantContext:
     return TenantContext(tenant_id=tenant_id, user_id=internal_user_id(identity))
 
 
-def _result_store() -> FileResultStore:
-    root = os.environ.get("EASYQUERY_RESULT_DIR")
-    if not root:
-        raise HTTPException(status_code=503, detail="Result storage is not configured")
+def _result_store() -> ResultStore:
     try:
-        keys, active_key_id = configured_secret_keys()
-        return FileResultStore(FilePath(root), keys, active_key_id, 16 * 1024 * 1024)
+        return configured_result_store()
     except (RuntimeError, TypeError, ValueError):
-        raise HTTPException(status_code=503, detail="Result encryption is not configured") from None
+        raise HTTPException(
+            status_code=503,
+            detail="Result storage or encryption is not configured",
+        ) from None
 
 
 def _approved_host(host: str, port: int) -> str:
@@ -892,7 +890,13 @@ def get_query_rows(
     store = _result_store()
     try:
         payload = json.loads(store.read(snapshot_id, tenant_id, context.user_id, job_id))
-    except (FileNotFoundError, InvalidTag, UnicodeDecodeError, ValueError) as exc:
+    except (
+        FileNotFoundError,
+        InvalidTag,
+        ResultStoreError,
+        UnicodeDecodeError,
+        ValueError,
+    ) as exc:
         _LOG.error("Unable to read result snapshot %s: %s", snapshot_id, type(exc).__name__)
         raise HTTPException(
             status_code=503, detail="Stored result snapshot is unavailable"

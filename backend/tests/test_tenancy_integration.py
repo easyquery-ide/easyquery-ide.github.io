@@ -25,6 +25,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from easyquery import api
 from easyquery.api import app, database_connection
 from easyquery.connectors.postgres import SourceQueryError, stream_query
 from easyquery.db_roles import (
@@ -45,7 +46,7 @@ from easyquery.result_service import (
     cleanup_expired_snapshots,
     persist_result_snapshot,
 )
-from easyquery.results import FileResultStore, encode_snapshot
+from easyquery.results import FileResultStore, ResultStoreError, encode_snapshot
 from easyquery.secrets import (
     EncryptedSecret,
     LocalKeyEncryptionKey,
@@ -489,7 +490,7 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
     app.dependency_overrides[require_identity] = lambda: current_identity[0]
     app.dependency_overrides[database_connection] = pooled_connection
 
-    async def request() -> tuple[httpx.Response, httpx.Response]:
+    async def request() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             page = await client.get(
@@ -498,14 +499,20 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
             )
             current_identity[0] = other_identity
             denied = await client.get(f"/api/organizations/{tenant_id}/queries/{job_id}/rows")
-            return page, denied
+            current_identity[0] = identity
+            unavailable_store = Mock()
+            unavailable_store.read.side_effect = ResultStoreError("storage unavailable")
+            monkeypatch.setattr(api, "_result_store", lambda: unavailable_store)
+            unavailable = await client.get(f"/api/organizations/{tenant_id}/queries/{job_id}/rows")
+            return page, denied, unavailable
 
     try:
-        page, denied = asyncio.run(request())
+        page, denied, unavailable = asyncio.run(request())
         assert page.status_code == 200
         assert page.json()["rows"] == [["second"]]
         assert page.json()["has_more"] is False
         assert denied.status_code == 404
+        assert unavailable.status_code == 503
     finally:
         app.dependency_overrides.clear()
         pool.close()

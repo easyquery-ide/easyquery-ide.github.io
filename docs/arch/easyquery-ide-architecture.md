@@ -219,7 +219,7 @@ Test in layers: unit tests for policy, type conversion and state transitions; co
 
 ## 10. Remaining decisions before implementation
 
-1. **Managed hosting:** Google Cloud KMS is selected as a supported key-wrapping provider. Choose the hosting operator, production OIDC provider and object store; establish deployment-specific data-processing and residency requirements.
+1. **Managed hosting:** Google Cloud is selected as the managed-hosting target. Google Cloud KMS and Cloud Storage adapters are implemented, but not live-cloud validated. Cloud Run, Cloud SQL, storage IAM/operations and the production OIDC provider remain deployment decisions; establish data-processing and residency requirements.
 2. **AI policies:** Confirm approved model/provider terms, administrator defaults, endpoint allowlists and budgets. ODN's provider list is the target, not proof every integration is already available here.
 3. **Open source:** Confirm the copyright owner and authority to publish/extract ODN code; adopt the recommended license and contribution policy described in [open-source governance](../open-source-governance.md).
 4. **Writes:** Design authorization, transaction and approval behavior for the next release before implementation.

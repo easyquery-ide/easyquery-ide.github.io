@@ -5,7 +5,6 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,7 +27,7 @@ from easyquery.result_service import (
     ResultQuotaExceeded,
     persist_result_snapshot,
 )
-from easyquery.results import FileResultStore
+from easyquery.results import ResultStore, ResultStoreError, configured_result_store
 from easyquery.secrets import (
     EncryptedSecret,
     SecretContext,
@@ -180,7 +179,7 @@ def run_once(
     queue_conn: psycopg.Connection[tuple[Any, ...]],
     app_conn: psycopg.Connection[tuple[Any, ...]],
     worker_id: str,
-    result_store: FileResultStore | None = None,
+    result_store: ResultStore | None = None,
     application_dsn: str | None = None,
 ) -> bool:
     claim = claim_job(
@@ -216,7 +215,7 @@ def run_once(
 def execute_claimed_job(
     app_conn: psycopg.Connection[tuple[Any, ...]],
     claim: ClaimedJob,
-    result_store: FileResultStore,
+    result_store: ResultStore,
     application_dsn: str | None = None,
 ) -> str:
     """Execute one supported read-only source query and publish its bounded snapshot."""
@@ -460,6 +459,10 @@ def execute_claimed_job(
                 return _finish_claim(app_conn, context, claim, "failed", "query_timeout")
             except TenantAccessDenied:
                 raise
+            except ResultStoreError:
+                return _finish_claim(
+                    app_conn, context, claim, "failed", "result_storage_unavailable"
+                )
             except SecretKeyProviderError:
                 return _finish_claim(
                     app_conn, context, claim, "failed", "result_encryption_unavailable"
@@ -671,11 +674,7 @@ def main() -> None:
     app_url = os.environ.get("EASYQUERY_DATABASE_URL")
     if not queue_url or not app_url:
         raise SystemExit("EASYQUERY_QUEUE_DATABASE_URL and EASYQUERY_DATABASE_URL are required")
-    result_dir = os.environ.get("EASYQUERY_RESULT_DIR")
-    if not result_dir:
-        raise SystemExit("EASYQUERY_RESULT_DIR is required")
-    keys, active_key_id = configured_secret_keys()
-    result_store = FileResultStore(Path(result_dir), keys, active_key_id, 16 * 1024 * 1024)
+    result_store = configured_result_store()
     worker_id = os.environ.get("EASYQUERY_WORKER_ID", str(uuid4()))
     once = os.environ.get("EASYQUERY_WORKER_ONCE") == "1"
     logging.basicConfig(level=os.environ.get("EASYQUERY_LOG_LEVEL", "INFO"))

@@ -20,10 +20,10 @@ This is the living development plan for EasyQuery IDE. The [architecture](./arch
 | Area | Status | Evidence / next action |
 | --- | --- | --- |
 | Product and architecture | Done for initial planning | [Architecture](./arch/easyquery-ide-architecture.md) documents the proposed design and agreed product direction. |
-| Local and self-hosted guidance | In progress | A local [Compose stack](./deployment/local-and-self-hosted.md#local-development-with-compose) is implemented and smoke-tested; production self-hosting, identity onboarding, backups and operations remain open. |
+| Local and self-hosted guidance | In progress | A local [Compose stack](./deployment/local-and-self-hosted.md#local-development-with-compose) is implemented and smoke-tested; Google Cloud is selected for managed hosting, while production self-hosting, identity onboarding, backups and operations remain open. |
 | Open-source governance | In progress | Apache-2.0, OneMuse as copyright owner and the initial maintainer were approved; [private vulnerability reporting](../SECURITY.md) is enabled. An initial dependency/asset inventory is recorded in [governance](./open-source-governance.md); distribution notices and LGPL/MPL review remain. |
 | Application skeleton | In progress | Development frontend, API and worker entry points, dependency locks and CI checks exist; the UI is not a usable IDE and deployment automation is missing. |
-| M1 backend foundations | In progress | Bearer and browser OIDC authentication, tenant/resource APIs, encrypted connection profiles, SQL-policy submission, durable jobs, PostgreSQL execution, renewable execution leases, Google Cloud KMS key wrapping, encrypted result snapshots and least-privilege member/role bootstrap are implemented; live KMS validation, production identity configuration, deployment wiring and complete crash/recovery testing remain. |
+| M1 backend foundations | In progress | Bearer and browser OIDC authentication, tenant/resource APIs, encrypted connection profiles, SQL-policy submission, durable jobs, PostgreSQL execution, renewable execution leases, Google Cloud KMS key wrapping, filesystem and Google Cloud Storage result adapters, and least-privilege member/role bootstrap are implemented; live cloud validation, production identity configuration, deployment wiring and complete crash/recovery testing remain. |
 | Connectors and AI | In progress | Bounded read-only PostgreSQL worker execution is implemented. BigQuery execution, the editor and configurable AI are still required; no EasyQuery feature has been released. |
 | Owners, issues and release date | Partly assigned | The initial maintainer is named; item owners and issues remain unassigned, and no dates or estimates are committed. |
 
@@ -55,11 +55,11 @@ Default for all unclaimed items: **Owner:** Unassigned; **issue/PR:** None yet.
 - [x] Add Apache-2.0 package metadata, record pinned dependency/assets in the [governance inventory](./open-source-governance.md), and obtain project-owner approval for the inventoried dependency distribution.
 - [ ] Include and verify applicable license texts/notices with redistributed dependency artifacts, including LGPL-3.0-only Psycopg and MPL-2.0 packages.
 
-### M0-02 — Community and security process · In progress
+### M0-02 — Community and security process · Complete
 
 - [x] A [governance recommendation](./open-source-governance.md) describes a proposed process.
 - [x] The initial maintainer, [contribution and release process](../CONTRIBUTING.md), [code of conduct](../CODE_OF_CONDUCT.md), and [security reporting process](../SECURITY.md) are documented; GitHub private vulnerability reporting was enabled and verified.
-- [ ] Verify the supplied conduct-reporting contact is operational and publish the policies with the repository changes. The files are currently uncommitted.
+- [x] The project owner confirmed `admin@easyquery.ai` is monitored, and the policies are published in the repository.
 
 ### M0-03 — Extraction provenance · In progress
 
@@ -82,7 +82,7 @@ Default for all unclaimed items: **Owner:** Unassigned; **issue/PR:** None yet.
 
 ## M1 — Multi-user platform and query foundations
 
-Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hosted CI now passes; remaining M0/M1 work includes open-source notices/contact confirmation, production identity/KMS operations, deployment wiring and reliability evidence. ODN reuse and the project license were authorized; third-party rights and provenance review remain open.
+Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hosted CI now passes; remaining M0/M1 work includes open-source notices, production identity/KMS operations, Google Cloud deployment wiring and reliability evidence. ODN reuse and the project license were authorized; third-party rights and provenance review remain open.
 
 ### M1-01 — Identity and organizations · In progress
 
@@ -91,7 +91,7 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hos
 - [x] Implement browser OIDC login/logout with PKCE, one-time state, nonce validation, hashed server-side sessions, secure cookies and cookie-mutation Origin checks. Integration tests cover the callback, replay rejection, session lookup, logout and CSRF rejection.
 - [x] The member-provisioning CLI uses a scoped security-definer function and a non-BYPASSRLS role; integration coverage verifies provisioning works while direct table inserts are denied.
 - [x] Document and test the local operator bootstrap, member provisioning, and restricted database role workflow.
-- [ ] Configure a production identity provider and document/test session expiry and revocation operations. No production login provider or deployment bootstrap is configured.
+- [ ] Configure a production identity provider and document/test session expiry and revocation operations. Provider-specific onboarding remains deferred; no production login provider or deployment bootstrap is configured.
 
 ### M1-02 — Tenant and resource authorization · In progress
 
@@ -109,7 +109,7 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hos
 - [x] Add Google Cloud KMS wrapping for per-secret data keys using ADC, authenticated context, and a bounded RPC timeout; unit tests verify the actual secret is never sent to KMS.
 - [x] Document CryptoKey IAM, workload identity, configuration, local ADC and key-version retention in the [deployment guide](./deployment/local-and-self-hosted.md#google-cloud-kms-key-wrapping).
 - [x] Map KMS API failures to explicit connection-secret or result-encryption job errors; worker integration tests verify both paths fail the job clearly without publishing results or terminating the worker.
-- [ ] Provision a real CryptoKey/workload identity and run live integration, rotation and recovery tests; no GCP credentials or project are configured in this workspace.
+- [ ] Configure local ADC and a disposable CryptoKey, then run live integration, rotation and recovery tests. ADC and a KMS key mapping are not currently configured in this workspace.
 
 ### M1-04 — Network and quota controls · In progress
 
@@ -136,6 +136,8 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M0-04 clean-checkout hos
 ### M1-07 — Results and retention · In progress
 
 - [x] Encrypted, bounded filesystem snapshots, single-snapshot-per-job metadata, tenant quota accounting, authorized result paging, PostgreSQL worker publication and a TTL cleanup command are implemented.
+- [x] Add a Google Cloud Storage result adapter with encrypted snapshots, create-only uploads, generation-pinned reads and explicit backend errors; fake-client tests cover encryption/context binding, size limits, preconditions, missing objects and API failures.
+- [ ] Validate the adapter against a live project, including bucket IAM, object lifecycle, backup and recovery.
 - [x] Provision the restricted result-maintenance role and grants for TTL cleanup; bootstrap integration tests verify its role attributes and effective privileges.
 - [ ] Add captured-result export and cleanup scheduling, and test snapshot restore/backup behavior.
 - [x] Unit and isolated PostgreSQL tests cover byte/row caps, encryption context, owner-only paging, lease loss, quota exhaustion and expiry cleanup.
@@ -166,7 +168,7 @@ Default: **Owner:** Unassigned; **issue/PR:** None yet. M3 depends on M1-01 thro
 
 Default: **Owner:** Unassigned; **issue/PR:** None yet. M4 depends on completion of M0–M3.
 
-- **M4-01 — Managed multi-user deployment** — Planned. Select and document the operator, hosting platform, OIDC, KMS, object storage, data-processing and residency requirements. **Done when:** a deployment passes cross-tenant, quota, recovery, monitoring and operational-readiness tests.
+- **M4-01 — Managed multi-user deployment** — Planned. Google Cloud is selected as the hosting target; validate and document the runtime, metadata database, object storage, OIDC, KMS, data-processing and residency configuration. **Done when:** a deployment passes cross-tenant, quota, recovery, monitoring and operational-readiness tests.
 - **M4-02 — Local and self-hosted documentation** — Planned. Replace the current planning checklist with tested installation commands, version requirements, configuration, OIDC bootstrap, secrets, upgrades, backup/restore and troubleshooting. **Done when:** clean-machine local and self-hosted smoke tests follow the published guides successfully.
 - **M4-03 — Reliability and accessibility** — Planned. Test keyboard navigation, responsive layouts, worker interruption, revocation, provider failure, cleanup, backups and restoration. **Done when:** failures and limitations are tracked, release-blocking issues are resolved, and evidence is linked.
 - **M4-04 — Release and community readiness** — Planned. Publish versioned release artifacts, supported-provider matrix, known limitations and security/reporting instructions. **Done when:** every gate below has evidence and the maintainers approve the release.
@@ -219,4 +221,6 @@ These are candidates, not v1 commitments. Create issues and add acceptance crite
 | 2026-12-09 | Added Apache-2.0 metadata to the Python distribution and recorded an initial dependency/asset license inventory. | The installed Python dependency set includes LGPL-3.0-only Psycopg and MPL-2.0 packages; the frontend lock reports Apache-2.0, BSD-3-Clause, ISC, MIT and MPL-2.0. No common image/font assets were found in `frontend/`. Required distribution notices and legal review remain open; the inventory is recorded in [governance](./open-source-governance.md). |
 | 2026-12-09 | Added atomic, lease-generation-fenced renewal for active query and queue leases; the worker cancellation monitor renews while execution is active and stops work if renewal is lost. | The security-definer renewal function checks active membership and updates both lease records together; application-grant integration tests keep execution limited to the worker role. Backend lint, format, mypy, lock check, wheel build, Compose config and all **207 tests** passed; active-renewal and cancellation/timeout paths are integration-tested. Production identity/KMS, hosted CI, BigQuery, further crash/recovery tests and the usable IDE remain open. |
 | 2026-12-09 | Added Google Cloud KMS envelope wrapping for per-secret data keys using ADC, plus provider configuration, operator guidance and explicit worker handling for KMS outages. | Fake-KMS unit tests verify AAD binding, key wrapping, data-key-only requests and explicit provider failures; PostgreSQL integration tests verify both connection-decryption and result-encryption failures are surfaced safely. Source mypy and all **212 backend tests** passed with PostgreSQL enabled. No live GCP project/workload identity test has been run; provider-specific identity onboarding, hosted CI, license notices, conduct-contact confirmation, further crash/recovery tests and the usable IDE remain open. |
-| 2026-12-09 | Published the M0/M1 foundation and fixed a transient frontend startup reset exposed by the first hosted CI run. | The follow-up [hosted CI run](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48429504137) passed backend tests, frontend lint/build and clean-checkout Compose startup/readiness/teardown; [GitHub Pages](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48429503463) built and deployed successfully. M0-04 is complete; dependency notices, conduct-contact verification, production identity/KMS, deployment readiness, further recovery tests and a usable IDE remain open, so neither M0 nor M1 is complete. |
+| 2026-12-09 | Published the M0/M1 foundation and fixed a transient frontend startup reset exposed by the first hosted CI run. | The follow-up [hosted CI run](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48429504137) passed backend tests, frontend lint/build and clean-checkout Compose startup/readiness/teardown; [GitHub Pages](https://github.com/easyquery-ide/easyquery-ide.github.io/actions/runs/48429503463) built and deployed successfully. M0-04 is complete; dependency notices, live KMS validation, production identity, deployment readiness, further recovery tests and a usable IDE remain open, so neither M0 nor M1 is complete. |
+| 2026-12-09 | Project owner confirmed the conduct-report address is monitored, selected Google Cloud for managed hosting and confirmed local GCP validation can be configured without sharing credentials. The owner has now configured the `ide.easyquery.ai` A record for the intended host. | M0-02 contact verification is complete. DNS setup does not establish a deployed service; Google Cloud KMS, DNS resolution, TLS, routing, Cloud runtime/database/object-storage choices and production OIDC onboarding still need validation. |
+| 2026-12-09 | Added a Google Cloud Storage adapter for encrypted result snapshots and wired API, worker and TTL cleanup to a shared result-store interface. | Fake-client tests passed. Full backend validation passed: 217 tests, Ruff, mypy and lock checks. The adapter has not been tested against a live Google Cloud project; bucket IAM, object lifecycle, backup/recovery, deployment wiring and M0/M1 release gates remain open. |

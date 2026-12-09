@@ -2,7 +2,6 @@
 
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,8 +9,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
-from easyquery.results import FileResultStore, encode_snapshot
-from easyquery.secrets import configured_secret_keys
+from easyquery.results import ResultStore, configured_result_store, encode_snapshot
 from easyquery.tenancy import TenantContext, tenant_transaction
 
 
@@ -29,7 +27,7 @@ class JobCancelled(Exception):
 
 def persist_result_snapshot(
     conn: psycopg.Connection[tuple[Any, ...]],
-    store: FileResultStore,
+    store: ResultStore,
     context: TenantContext,
     job_id: UUID,
     lease_owner: str,
@@ -178,9 +176,9 @@ def persist_result_snapshot(
 
 def cleanup_expired_snapshots(
     conn: psycopg.Connection[tuple[Any, ...]],
-    store: FileResultStore,
+    store: ResultStore,
 ) -> int:
-    """Delete expired files and metadata; safe to rerun after partial filesystem failure."""
+    """Delete expired objects and metadata; safe to rerun after partial storage failure."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("result cleanup requires an idle connection")
     removed = 0
@@ -212,13 +210,9 @@ def cleanup_expired_snapshots(
 
 def main() -> None:
     database_url = os.environ.get("EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL")
-    result_dir = os.environ.get("EASYQUERY_RESULT_DIR")
-    if not database_url or not result_dir:
-        raise SystemExit(
-            "EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL and EASYQUERY_RESULT_DIR are required"
-        )
-    keys, active_key_id = configured_secret_keys()
-    store = FileResultStore(Path(result_dir), keys, active_key_id, 16 * 1024 * 1024)
+    if not database_url:
+        raise SystemExit("EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL is required")
+    store = configured_result_store()
     with psycopg.connect(database_url, autocommit=True) as conn:
         removed = cleanup_expired_snapshots(conn, store)
     print(f"Removed {removed} expired result snapshots")
