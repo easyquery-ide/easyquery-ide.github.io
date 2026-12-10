@@ -130,6 +130,27 @@ def test_snapshot_storage_encrypts_binds_context_and_uses_private_files(tmp_path
         store.read(snapshot_id, tenant_id, owner_id, job_id)
 
 
+def test_filesystem_result_store_reports_storage_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = LocalKeyEncryptionKey("key-1", bytes(range(32)))
+    root = tmp_path / "results"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    store = FileResultStore(root, {"key-1": key}, "key-1", 1024)
+    snapshot_id, tenant_id, owner_id, job_id = (uuid4() for _ in range(4))
+
+    with pytest.raises(ResultStoreError, match="permissions"):
+        store.write(snapshot_id, tenant_id, owner_id, job_id, b"result")
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError("storage unavailable")
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    with pytest.raises(ResultStoreError, match="delete"):
+        store.delete(snapshot_id)
+
+
 def test_google_cloud_storage_result_store_encrypts_and_uses_immutable_objects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

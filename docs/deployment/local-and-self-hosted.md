@@ -117,6 +117,57 @@ them from a secret manager and never commit them. The Compose stack uses this
 bootstrap only for its disposable local metadata database. These backend
 capabilities are not a complete or supported self-hosted deployment.
 
+The local catalog explorer makes short, bounded metadata requests from the API.
+For PostgreSQL, the API needs the same approved source network access and TLS
+trust configuration as the worker; Compose mounts the sample CA for both.
+BigQuery browsing requires dataset-list, table-list and table-metadata permissions
+for the configured service account. Catalog requests are filtered to the
+connection's object allowlist, are paginated, and recheck access after the
+provider responds. They share the per-user query request-rate limit. A page may
+be empty while another page is available because unauthorized BigQuery objects
+are filtered out. **Test connection** performs a metadata request only; it does
+not prove that a particular SQL query or BigQuery job can run. Editor completion
+uses only the currently visible catalog page: open a schema or dataset for table
+names, or a table for its columns. It is not a complete schema index, and
+BigQuery suggestions use dataset/table paths rather than project-qualified paths.
+Refreshing or navigating the catalog fetches metadata again; completion is not
+a substitute for current authorization checks when running SQL.
+
+The local workspace also supports BigQuery profiles using encrypted service-account
+JSON, an explicit billing project and location, and allowed datasets. A query is
+dry-run before submission and again in the worker. Table queries require explicit
+confirmation even below the usual 10 GiB threshold because estimates can
+understate actual work; the confirmation shows the maximum billed bytes. A
+zero-byte estimate for a table query is treated as unknown and cannot run: Google
+documents that row-level security and federated sources can hide or underestimate
+scans. This also rejects genuinely zero-byte table queries until a reliable
+distinction is available. See [BigQuery dry-run limitations](https://cloud.google.com/bigquery/docs/running-queries#dry-run-query).
+
+The current per-job maximum billed is 100 decimal GB for members and 200 decimal
+GB for administrators. An operator can impose a lower organization-wide cap
+using an appropriately restricted metadata-database administrative connection:
+
+```sql
+INSERT INTO easyquery.tenant_usage (tenant_id, max_bigquery_bytes)
+VALUES ('ORGANIZATION_UUID', 1000000000)
+ON CONFLICT (tenant_id) DO UPDATE SET max_bigquery_bytes = EXCLUDED.max_bigquery_bytes;
+```
+
+Set `max_bigquery_bytes` to `NULL` to remove that organization override; it
+cannot increase the role-based cap. The API and worker cannot modify this
+setting. A changed cap invalidates outstanding estimates and queued jobs are
+rechecked before submission; it does not retroactively cap an already-submitted
+job. These are byte limits, not dollar budgets. BigQuery may process more than
+the displayed estimate after the final dry run, up to the configured per-job
+cap. Operators must set separate cloud billing controls and avoid using this
+experimental workspace for unapproved charges. Provider job reconciliation,
+live cancellation, and production egress controls remain incomplete. For an
+uncertain BigQuery job, the workspace can check its exact provider job ID without
+resubmitting SQL. A successful lookup reports the provider status but does not
+restore captured results or change the internal unknown status. A failed lookup
+does not prove the job was never submitted. Local Compose worker egress is not
+a production network policy.
+
 ## Current result-storage configuration
 
 The filesystem adapter stores context-bound encrypted snapshots under
@@ -137,6 +188,8 @@ duplicate names, uses UTF-8 and standard CSV quoting, represents nested arrays
 and objects as compact JSON, and writes null and empty strings as empty cells.
 Precision-sensitive strings are preserved in the file; spreadsheet software
 may still change them on import.
+PostgreSQL integers outside JavaScript's safe integer range are represented as
+decimal strings in snapshots and result pages, as are PostgreSQL decimal values.
 
 Like ODN's artifact CSV, values and headers are not modified to prevent
 spreadsheet formulas. A cell starting with `=`, `+`, `-`, `@`, or other
@@ -196,6 +249,10 @@ and [Python client documentation](https://docs.cloud.google.com/python/docs/refe
 Run packaged migrations using a dedicated trusted migration role with `BYPASSRLS`;
 it owns a narrowly scoped security-definer function that reconciles jobs after
 membership revocation. Never use that role for API or worker runtime connections.
+Migration `0007_saved_queries` backfills version history for existing saved SQL.
+It rejects duplicate names within an owner and organization rather than deleting
+data. Before upgrading an existing database, back it up and resolve any such
+duplicates explicitly; test the upgrade and restore on a separate copy first.
 
 Expired metadata and result objects are removed by
 `uv run --locked easyquery-cleanup-results`. The command requires
@@ -217,6 +274,31 @@ From the repository root, generate local-only credentials and start the stack:
 bash scripts/dev-env.sh
 docker compose up --build
 ```
+
+The local frontend enables an experimental SQL workspace. After configuring an
+OIDC issuer and provisioning a member as described below, users can add an
+approved PostgreSQL connection, run the editor text or selection, inspect paged
+captured results, cancel active work and download a captured CSV. The sample
+source is `sample-source:5432`, database `easyquery_sample`, user
+`easyquery_readonly`, with `analytics.sample_sales` as an allowed object; its
+password is in the private local `.env`. The workspace requires the backend
+destination allowlist and a verified TLS certificate; it does not bypass either.
+Saved SQL is private to its owner and organization. Users can search, save,
+reopen, delete and inspect up to 20 retained versions; concurrent edits are
+rejected rather than overwritten. Search returns at most 500 matches, so narrow
+the search if needed. The experimental workspace also supports BigQuery execution
+and catalog browsing as described above; AI is not yet available. Never commit
+or share the service-account JSON file. Profile owners can replace credentials
+and delete unused connections. Deletion is blocked while any user's query
+history references the connection, including history hidden from the owner.
+There is currently no job-history deletion workflow, so such a connection may
+remain undeletable. This workspace is not enabled in the restricted public preview.
+
+The result volume must be owned by the runtime user and private (mode `0700`).
+New Compose volumes inherit these permissions from the image. An existing
+volume created with broader permissions requires an operator to correct its
+ownership and mode before queries can publish results; do not remove it merely
+to reset permissions.
 
 The generator creates a mode-0600 `.env` file with fresh random local database
 passwords and an encryption key; it refuses to overwrite an existing file.

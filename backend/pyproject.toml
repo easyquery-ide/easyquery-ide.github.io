@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "cryptography>=44,<47",
     "fastapi>=0.115,<1",
+    "google-cloud-bigquery>=3.30,<4",
     "google-cloud-kms>=3.18,<4",
     "google-cloud-storage>=2.18,<4",
     "httpx>=0.28,<1",

@@ -79,3 +79,10 @@ def test_result_values_preserve_precision_and_encode_binary_types() -> None:
     assert converted["timestamp"] == "2026-12-09T00:00:00+00:00"
     assert converted["bytes"] == "AP8="
     assert isinstance(converted["nested"][0], str)
+
+
+def test_large_integers_remain_exact_in_json_consumers() -> None:
+    assert postgres._json_value(9_007_199_254_740_991) == 9_007_199_254_740_991
+    assert postgres._json_value(9_007_199_254_740_992) == "9007199254740992"
+    assert postgres._json_value(-9_007_199_254_740_992) == "-9007199254740992"
+    assert postgres._json_value(True) is True

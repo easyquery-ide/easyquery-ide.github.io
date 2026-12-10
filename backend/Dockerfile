@@ -8,8 +8,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir uv==0.12.18 \
     && groupadd --system --gid 10001 easyquery \
     && useradd --system --uid 10001 --gid easyquery --create-home easyquery \
-    && mkdir -p /var/lib/easyquery/results \
-    && chown easyquery:easyquery /var/lib/easyquery/results
+    && install -d -m 700 -o easyquery -g easyquery /var/lib/easyquery/results
 
 COPY backend/pyproject.toml backend/uv.lock ./
 COPY backend/src ./src

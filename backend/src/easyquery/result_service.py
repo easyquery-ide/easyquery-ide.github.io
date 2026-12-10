@@ -25,6 +25,10 @@ class JobCancelled(Exception):
     """The job was cancelled before its result could be published."""
 
 
+class ConnectionAccessRevoked(Exception):
+    """The requester lost access to the connection during execution."""
+
+
 def persist_result_snapshot(
     conn: psycopg.Connection[tuple[Any, ...]],
     store: ResultStore,
@@ -90,6 +94,19 @@ def persist_result_snapshot(
                     raise JobFenceLost("query job lease expired while cancelling")
                 cancelled = True
             else:
+                connection = scoped.execute(
+                    """
+                    SELECT p.id FROM easyquery.query_jobs j
+                    JOIN easyquery.connection_profiles p
+                      ON p.tenant_id = j.tenant_id AND p.id = j.connection_id
+                    WHERE j.tenant_id = %s AND j.id = %s
+                    """,
+                    (context.tenant_id, job_id),
+                ).fetchone()
+                if connection is None:
+                    raise ConnectionAccessRevoked(
+                        "connection access was revoked before result publication"
+                    )
                 quota = scoped.execute(
                     """
                     UPDATE easyquery.tenant_usage

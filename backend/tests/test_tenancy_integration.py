@@ -15,13 +15,14 @@ from pathlib import Path
 from typing import Any, Literal, Self
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
 import psycopg
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.api_core.exceptions import ServiceUnavailable
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
@@ -29,6 +30,7 @@ from psycopg_pool import ConnectionPool
 
 from easyquery import api
 from easyquery.api import app, database_connection
+from easyquery.catalog import postgres_catalog
 from easyquery.connectors.postgres import SourceQueryError, stream_query
 from easyquery.db_roles import (
     ROLE_PASSWORD_ENV,
@@ -97,6 +99,11 @@ def database() -> Iterator[tuple[psycopg.Connection[Any], psycopg.Connection[Any
             owner.execute(
                 sql.SQL(
                     "GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.saved_queries TO {}"
+                ).format(sql.Identifier(role))
+            )
+            owner.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.saved_query_versions TO {}"
                 ).format(sql.Identifier(role))
             )
             owner.execute(
@@ -190,6 +197,654 @@ def test_tenant_owner_isolation_and_revocation(
     assert owner.execute(
         "SELECT id FROM easyquery.saved_queries WHERE id = %s", (query_id,)
     ).fetchone()
+
+
+def test_saved_sql_api_is_private_versioned_and_bounded(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+) -> None:
+    owner, _, app_dsn = database
+    tenant_id, other_tenant, private_connection = (uuid4() for _ in range(3))
+    identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="saved-owner",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    other_identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="another-user",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    user_id = internal_user_id(identity)
+    other_user_id = internal_user_id(other_identity)
+    owner.execute(
+        "INSERT INTO easyquery.organizations VALUES (%s, 'a'), (%s, 'b')",
+        (tenant_id, other_tenant),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
+        "VALUES (%s, %s, 'member'), (%s, %s, 'member'), (%s, %s, 'member')",
+        (tenant_id, user_id, tenant_id, other_user_id, other_tenant, user_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.connection_profiles "
+        "(id, tenant_id, owner_id, name, dialect, host, port, username, database_name) "
+        "VALUES (%s, %s, %s, 'other', 'postgres', 'db.example', 5432, 'readonly', 'sales')",
+        (private_connection, tenant_id, other_user_id),
+    )
+    current_identity = [identity]
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    app.dependency_overrides[require_identity] = lambda: current_identity[0]
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            base = f"/api/organizations/{tenant_id}/saved-queries"
+            body = {
+                "name": "Sales Report.sql",
+                "sql": "WITH s AS (SELECT * FROM analytics.sales) SELECT * FROM s",
+                "dialect": "postgres",
+            }
+            denied = await client.post(
+                base, json={**body, "connection_id": str(private_connection)}
+            )
+            assert denied.status_code == 404
+            created = await client.post(base, json=body)
+            assert created.status_code == 201
+            saved = created.json()
+            assert saved["name"] == "sales_report"
+            assert saved["tables"] == ["analytics.sales"]
+            assert saved["version"] == 1
+            query_path = f"{base}/{saved['id']}"
+            assert (await client.post(base, json=body)).status_code == 409
+            assert (await client.post(base, json={**body, "name": "!!!"})).status_code == 422
+            listed = await client.get(base)
+            assert len(listed.json()) == 1 and "sql" not in listed.json()[0]
+
+            updated = await client.put(query_path, json={"version": 1, "sql": "SELECT 2"})
+            assert updated.status_code == 200 and updated.json()["version"] == 2
+            stale = await client.put(query_path, json={"version": 1, "sql": "SELECT 3"})
+            assert stale.status_code == 409 and stale.json()["detail"]["version"] == 2
+            for version in range(2, 22):
+                result = await client.put(
+                    query_path, json={"version": version, "sql": f"SELECT {version + 1}"}
+                )
+                assert result.status_code == 200
+            history = (await client.get(f"{query_path}/versions")).json()
+            assert len(history) == 20
+            assert [entry["version"] for entry in history] == list(range(22, 2, -1))
+            renamed = await client.put(query_path, json={"version": 22, "name": "renamed"})
+            assert renamed.status_code == 200 and renamed.json()["version"] == 23
+            stale_metadata = await client.put(
+                query_path, json={"version": 22, "description": "concurrent edit"}
+            )
+            assert stale_metadata.status_code == 409
+
+            current_identity[0] = other_identity
+            assert (await client.get(base)).json() == []
+            assert (await client.get(query_path)).status_code == 404
+            assert (await client.get(f"{query_path}/versions")).status_code == 404
+            assert (await client.delete(query_path)).status_code == 404
+            current_identity[0] = identity
+            assert (
+                await client.get(f"/api/organizations/{other_tenant}/saved-queries/{saved['id']}")
+            ).status_code == 404
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = false WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            assert (await client.get(query_path)).status_code == 403
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = true WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            assert (await client.delete(query_path)).status_code == 204
+            assert (await client.get(query_path)).status_code == 404
+            assert owner.execute(
+                "SELECT count(*) FROM easyquery.saved_query_versions WHERE query_id = %s",
+                (saved["id"],),
+            ).fetchone() == (0,)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
+
+
+def test_postgres_catalog_pages_and_hides_unallowed_objects(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+) -> None:
+    owner, _, _ = database
+    schema = f"catalog_{uuid4().hex}"
+    owner.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    try:
+        for name in ("alpha", "beta", "private"):
+            owner.execute(
+                sql.SQL("CREATE TABLE {}.{} (id bigint NOT NULL, label text)").format(
+                    sql.Identifier(schema), sql.Identifier(name)
+                )
+            )
+        patterns = [f"{schema}.alpha", f"{schema}.beta"]
+        root = postgres_catalog(owner, patterns, [], None, 1)
+        assert [node["name"] for node in root["nodes"]] == [schema]
+        first = postgres_catalog(owner, patterns, [schema], None, 1)
+        second = postgres_catalog(owner, patterns, [schema], first["next_page_token"], 1)
+        assert [node["name"] for node in first["nodes"]] == ["alpha"]
+        assert [node["name"] for node in second["nodes"]] == ["beta"]
+        assert second["next_page_token"] is None
+        columns = postgres_catalog(owner, patterns, [schema, "alpha"], None, 1)
+        assert columns["nodes"][0]["name"] == "id"
+        assert columns["nodes"][0]["nullable"] is False
+        assert columns["next_page_token"] == "1"
+        with pytest.raises(ValueError):
+            postgres_catalog(owner, patterns, [schema, "private"], None, 10)
+    finally:
+        owner.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_bigquery_estimates_require_authorized_matching_confirmed_receipts(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, _, app_dsn = database
+    tenant_id = uuid4()
+    identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="estimate-owner",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    other = VerifiedToken(
+        issuer="https://id.example",
+        subject="estimate-other",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    user_id = internal_user_id(identity)
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
+        "VALUES (%s, %s, 'member'), (%s, %s, 'member')",
+        (tenant_id, user_id, tenant_id, internal_user_id(other)),
+    )
+    monkeypatch.setenv("EASYQUERY_SECRET_KEYS", json.dumps({"key-1": bytes(range(32)).hex()}))
+    monkeypatch.setenv("EASYQUERY_ACTIVE_SECRET_KEY_ID", "key-1")
+    configured_secret_keys.cache_clear()
+    estimate_value: list[int | None] = [11 * 1024**3]
+    revoke = [False]
+    revoke_catalog = [False]
+    catalog_calls: list[bool] = []
+    provider_job = Mock(state="DONE", error_result=None)
+    provider_lookup: list[str] = []
+    revoke_provider = [False]
+
+    class FakeBigQuery:
+        def __init__(self, *args: object) -> None:
+            self.client = Mock()
+            self.client.get_job.side_effect = self.get_job
+
+        def get_job(self, job_id: str, **kwargs: object) -> Mock:
+            provider_lookup.append(job_id)
+            if revoke_provider[0]:
+                owner.execute(
+                    "UPDATE easyquery.memberships SET active = false "
+                    "WHERE tenant_id = %s AND user_id = %s",
+                    (tenant_id, user_id),
+                )
+            return provider_job
+
+        def estimate(self, statement: str) -> int | None:
+            if revoke[0]:
+                owner.execute(
+                    "UPDATE easyquery.memberships SET active = false "
+                    "WHERE tenant_id = %s AND user_id = %s",
+                    (tenant_id, user_id),
+                )
+            return estimate_value[0]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(api, "BigQueryConnector", FakeBigQuery)
+    monkeypatch.setattr(api, "service_account_credentials", lambda secret: None)
+
+    def fake_catalog(*args: object) -> dict[str, object]:
+        catalog_calls.append(True)
+        if revoke_catalog[0]:
+            owner.execute(
+                "DELETE FROM easyquery.connection_grants WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, internal_user_id(other)),
+            )
+        return {"nodes": [], "next_page_token": None}
+
+    monkeypatch.setattr(api, "bigquery_catalog", fake_catalog)
+    current_identity = [identity]
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    app.dependency_overrides[require_identity] = lambda: current_identity[0]
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            base = f"/api/organizations/{tenant_id}"
+            created = await client.post(
+                f"{base}/connections",
+                json={
+                    "name": "BQ",
+                    "dialect": "bigquery",
+                    "project_id": "test-project",
+                    "billing_project": "billing-project",
+                    "location": "US",
+                    "datasets": ["sales"],
+                    "secret": '{"type":"service_account"}',
+                },
+            )
+            assert created.status_code == 201
+            connection_id = created.json()["id"]
+            sql_text = "SELECT * FROM `test-project.sales.orders`"
+            body = {"connection_id": connection_id, "sql": sql_text, "idempotency_key": "one"}
+            assert (await client.post(f"{base}/queries", json=body)).status_code == 409
+            endpoint = f"{base}/connections/{connection_id}/estimate"
+            denied_sql = await client.post(
+                endpoint, json={"sql": "SELECT * FROM `other.data.table`"}
+            )
+            assert denied_sql.status_code == 422
+            estimated = await client.post(endpoint, json={"sql": sql_text})
+            assert estimated.status_code == 200
+            data = estimated.json()
+            assert data["confirmation_required"] is True
+            assert data["bytes_processed"] == 11 * 1024**3
+            receipt = data["receipt"]
+            current_identity[0] = other
+            assert (await client.post(endpoint, json={"sql": sql_text})).status_code == 404
+            catalog_endpoint = f"{base}/connections/{connection_id}/catalog"
+            assert (await client.get(catalog_endpoint)).status_code == 404
+            assert not catalog_calls
+            assert (
+                await client.post(f"{base}/queries", json={**body, "estimate_receipt": receipt})
+            ).status_code == 404
+            current_identity[0] = identity
+            assert (await client.get(catalog_endpoint)).status_code == 200
+            owner.execute(
+                "INSERT INTO easyquery.connection_grants (tenant_id, connection_id, user_id, granted_by) "
+                "VALUES (%s, %s, %s, %s)",
+                (tenant_id, connection_id, internal_user_id(other), user_id),
+            )
+            current_identity[0] = other
+            revoke_catalog[0] = True
+            assert (await client.get(catalog_endpoint)).status_code == 409
+            current_identity[0] = identity
+            different = await client.post(
+                f"{base}/queries",
+                json={**body, "sql": "SELECT 1", "estimate_receipt": receipt, "confirmed": True},
+            )
+            assert different.status_code == 409
+            unconfirmed = await client.post(
+                f"{base}/queries", json={**body, "estimate_receipt": receipt}
+            )
+            assert unconfirmed.status_code == 409
+            assert unconfirmed.json()["detail"]["code"] == "confirmation_required"
+            submitted = await client.post(
+                f"{base}/queries", json={**body, "estimate_receipt": receipt, "confirmed": True}
+            )
+            assert submitted.status_code == 202
+            assert (
+                await client.post(
+                    f"{base}/queries", json={**body, "estimate_receipt": receipt, "confirmed": True}
+                )
+            ).json()["id"] == submitted.json()["id"]
+            query_id = submitted.json()["id"]
+            provider_endpoint = f"{base}/queries/{query_id}/provider-status"
+            assert (await client.get(provider_endpoint)).status_code == 409
+            owner.execute(
+                "UPDATE easyquery.query_jobs SET status = 'unknown', "
+                "state = state || %s WHERE id = %s",
+                (Jsonb({"provider_job_id": f"easyquery_{UUID(query_id).hex}"}), query_id),
+            )
+            status = await client.get(provider_endpoint)
+            assert status.status_code == 200 and status.json()["status"] == "succeeded"
+            assert provider_lookup[-1] == f"easyquery_{UUID(query_id).hex}"
+            provider_job.error_result = {"reason": "stopped"}
+            assert (await client.get(provider_endpoint)).json()["status"] == "cancelled"
+            provider_job.error_result = {}
+            assert (await client.get(provider_endpoint)).json()["status"] == "failed"
+            provider_job.error_result = None
+            current_identity[0] = other
+            assert (await client.get(provider_endpoint)).status_code == 404
+            current_identity[0] = identity
+            revoke_provider[0] = True
+            assert (await client.get(provider_endpoint)).status_code == 403
+            revoke_provider[0] = False
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = true WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            estimate_value[0] = None
+            unknown = (await client.post(endpoint, json={"sql": sql_text})).json()
+            assert unknown["bytes_processed"] is None and unknown["receipt"] is None
+            estimate_value[0] = 0
+            hidden = (await client.post(endpoint, json={"sql": sql_text})).json()
+            assert hidden["bytes_processed"] is None and hidden["receipt"] is None
+            scalar = (await client.post(endpoint, json={"sql": "SELECT 1"})).json()
+            assert scalar["bytes_processed"] == 0 and scalar["receipt"] is not None
+            estimate_value[0] = 1
+            small = (await client.post(endpoint, json={"sql": sql_text})).json()
+            assert small["confirmation_required"] is True
+            small_unconfirmed = await client.post(
+                f"{base}/queries",
+                json={**body, "idempotency_key": "small", "estimate_receipt": small["receipt"]},
+            )
+            assert small_unconfirmed.status_code == 409
+            assert small_unconfirmed.json()["detail"]["code"] == "confirmation_required"
+            owner.execute(
+                "UPDATE easyquery.tenant_usage SET max_bigquery_bytes = 5 WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            estimate_value[0] = 6
+            limited = (await client.post(endpoint, json={"sql": sql_text})).json()
+            assert limited["maximum_bytes_billed"] == 5 and limited["receipt"] is None
+            estimate_value[0] = 5
+            limited_receipt = (await client.post(endpoint, json={"sql": sql_text})).json()[
+                "receipt"
+            ]
+            owner.execute(
+                "UPDATE easyquery.tenant_usage SET max_bigquery_bytes = 4 WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            stale_limit = await client.post(
+                f"{base}/queries",
+                json={
+                    **body,
+                    "idempotency_key": "stale-limit",
+                    "estimate_receipt": limited_receipt,
+                    "confirmed": True,
+                },
+            )
+            assert stale_limit.status_code == 409
+            owner.execute(
+                "UPDATE easyquery.tenant_usage SET max_bigquery_bytes = NULL WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            estimate_value[0] = 100 * 10**9 + 1
+            over_cap = (await client.post(endpoint, json={"sql": sql_text})).json()
+            assert (
+                over_cap["receipt"] is None
+                and over_cap["bytes_processed"] > over_cap["maximum_bytes_billed"]
+            )
+            estimate_value[0] = 1
+            old_receipt = (await client.post(endpoint, json={"sql": sql_text})).json()["receipt"]
+            replaced = await client.put(
+                f"{base}/connections/{connection_id}/secret",
+                json={"secret": '{"type":"service_account"}'},
+            )
+            assert replaced.status_code == 204
+            changed = await client.post(
+                f"{base}/queries",
+                json={**body, "idempotency_key": "two", "estimate_receipt": old_receipt},
+            )
+            assert changed.status_code == 409
+            revoke[0] = True
+            assert (await client.post(endpoint, json={"sql": sql_text})).status_code == 403
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
+        configured_secret_keys.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_status", "expected_error"),
+    [
+        ("success", "succeeded", None),
+        ("changed", "failed", "estimate_changed"),
+        ("unknown_estimate", "failed", "estimate_unavailable"),
+        ("hidden_estimate", "failed", "estimate_unavailable"),
+        ("tenant_cap_changed", "failed", "estimate_invalid"),
+        ("uncertain_submission", "unknown", "execution_outcome_unknown"),
+        ("no_monitor", "failed", "cancellation_monitor_unavailable"),
+        ("expired", "failed", "estimate_expired"),
+        ("cancel_before_submit", "cancelled", "cancelled"),
+        ("cancel_during_submit", "cancelled", "cancelled"),
+        ("cancel_running", "cancelled", "cancelled"),
+        ("grant_revoked", "failed", "connection_access_revoked"),
+        ("grant_revoked_at_publication", "unknown", "connection_access_revoked"),
+    ],
+)
+def test_bigquery_worker_rechecks_estimates_and_fences_submission(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+    expected_status: str,
+    expected_error: str | None,
+) -> None:
+    from easyquery import worker
+
+    owner, app_conn, app_dsn = database
+    tenant_id, user_id, connection_id, job_id = (uuid4() for _ in range(4))
+    profile_owner = (
+        uuid4() if scenario in {"grant_revoked", "grant_revoked_at_publication"} else user_id
+    )
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+        (tenant_id, user_id),
+    )
+    if profile_owner != user_id:
+        owner.execute(
+            "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+            (tenant_id, profile_owner),
+        )
+    key = bytes(range(32))
+    encryption_key = LocalKeyEncryptionKey("test", key)
+    encrypted = encryption_key.encrypt(
+        b'{"type":"service_account"}',
+        SecretContext(tenant_id, profile_owner, "bigquery", "database-connection"),
+    )
+    updated_at = owner.execute(
+        """
+        INSERT INTO easyquery.connection_profiles
+            (id, tenant_id, owner_id, name, dialect, options,
+             secret_key_id, secret_wrapped_key, secret_ciphertext)
+        VALUES (%s, %s, %s, 'BQ', 'bigquery', %s, %s, %s, %s)
+        RETURNING updated_at
+        """,
+        (
+            connection_id,
+            tenant_id,
+            profile_owner,
+            Jsonb(
+                {
+                    "project_id": "test-project",
+                    "billing_project": "billing-project",
+                    "location": "US",
+                    "datasets": ["sales"],
+                }
+            ),
+            encrypted.key_id,
+            encrypted.wrapped_key,
+            encrypted.ciphertext,
+        ),
+    ).fetchone()[0]
+    if profile_owner != user_id:
+        owner.execute(
+            "INSERT INTO easyquery.connection_grants (tenant_id, connection_id, user_id, granted_by) "
+            "VALUES (%s, %s, %s, %s)",
+            (tenant_id, connection_id, user_id, profile_owner),
+        )
+    owner.execute(
+        "INSERT INTO easyquery.tenant_usage (tenant_id, active_jobs) VALUES (%s, 1)", (tenant_id,)
+    )
+    if scenario == "tenant_cap_changed":
+        owner.execute(
+            "UPDATE easyquery.tenant_usage SET max_bigquery_bytes = 99 WHERE tenant_id = %s",
+            (tenant_id,),
+        )
+    owner.execute(
+        """
+        INSERT INTO easyquery.query_jobs
+            (id, tenant_id, owner_id, connection_id, idempotency_key, sql_text, status, state)
+        VALUES (%s, %s, %s, %s, 'bq-job', %s, 'queued', %s)
+        """,
+        (
+            job_id,
+            tenant_id,
+            user_id,
+            connection_id,
+            "SELECT * FROM `test-project.sales.orders`",
+            Jsonb(
+                {
+                    "estimated_bytes": 0 if scenario == "hidden_estimate" else 100,
+                    "maximum_bytes_billed": 100 * 10**9,
+                    "estimate_expires_at": int(time.time())
+                    + (-1 if scenario == "expired" else 300),
+                    "profile_updated_at": updated_at.isoformat(),
+                }
+            ),
+        ),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.job_claim_queue (job_id, tenant_id, owner_id) VALUES (%s, %s, %s)",
+        (job_id, tenant_id, user_id),
+    )
+    monkeypatch.setenv("EASYQUERY_SECRET_KEYS", json.dumps({"test": key.hex()}))
+    monkeypatch.setenv("EASYQUERY_ACTIVE_SECRET_KEY_ID", "test")
+    configured_secret_keys.cache_clear()
+    submissions: list[dict[str, object]] = []
+    cancellation_seen = threading.Event()
+    monkeypatch.setattr(
+        worker, "_CANCEL_POLL_SECONDS", 60 if scenario == "grant_revoked_at_publication" else 0.01
+    )
+
+    class ObservedCancellation(worker._BigQueryCancellation):
+        def cancel_safe(self, *, timeout: float) -> None:
+            super().cancel_safe(timeout=timeout)
+            cancellation_seen.set()
+
+    monkeypatch.setattr(worker, "_BigQueryCancellation", ObservedCancellation)
+
+    def request_cancel() -> None:
+        owner.execute(
+            "UPDATE easyquery.query_jobs SET status = 'cancel_requested', cancel_requested = true "
+            "WHERE id = %s",
+            (job_id,),
+        )
+        assert cancellation_seen.wait(5)
+
+    class FakeBigQuery:
+        def __init__(self, *args: object) -> None:
+            pass
+
+        def estimate(self, statement: str) -> int | None:
+            if scenario == "cancel_before_submit":
+                request_cancel()
+            if scenario == "grant_revoked":
+                owner.execute(
+                    "DELETE FROM easyquery.connection_grants "
+                    "WHERE tenant_id = %s AND connection_id = %s AND user_id = %s",
+                    (tenant_id, connection_id, user_id),
+                )
+                assert cancellation_seen.wait(5)
+            return {"changed": 101, "unknown_estimate": None}.get(scenario, 100)
+
+        def submit(self, statement: str, **kwargs: object) -> Mock:
+            submissions.append(kwargs)
+            if scenario == "uncertain_submission":
+                raise ServiceUnavailable("synthetic transport failure")
+            if scenario == "cancel_during_submit":
+                request_cancel()
+                return Mock(error_result={"reason": "stopped"})
+            if scenario == "cancel_running":
+                return Mock(error_result={"reason": "stopped"})
+            return Mock(error_result=None)
+
+        def results(
+            self, job: object, timeout_seconds: int
+        ) -> tuple[list[dict[str, str]], Iterator[list[object]]]:
+            if scenario == "cancel_during_submit":
+                assert isinstance(job, Mock) and job.cancel.called
+                raise ServiceUnavailable("synthetic cancelled query")
+            if scenario == "cancel_running":
+                request_cancel()
+                assert isinstance(job, Mock) and job.cancel.called
+                raise ServiceUnavailable("synthetic cancelled query")
+            if scenario == "grant_revoked_at_publication":
+                owner.execute(
+                    "DELETE FROM easyquery.connection_grants "
+                    "WHERE tenant_id = %s AND connection_id = %s AND user_id = %s",
+                    (tenant_id, connection_id, user_id),
+                )
+            return [{"name": "value", "type": "INT64"}], iter([["9007199254740992"]])
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("easyquery.worker.BigQueryConnector", FakeBigQuery)
+    monkeypatch.setattr("easyquery.worker.service_account_credentials", lambda secret: None)
+    store = FileResultStore(tmp_path / "bigquery-results", {"test": encryption_key}, "test", 4096)
+    try:
+        assert run_once(
+            app_conn,
+            app_conn,
+            "bq-worker",
+            store,
+            application_dsn=None if scenario == "no_monitor" else app_dsn,
+        )
+        status, error, state = owner.execute(
+            "SELECT status, error_code, state FROM easyquery.query_jobs WHERE id = %s", (job_id,)
+        ).fetchone()
+        assert (status, error) == (expected_status, expected_error)
+        assert state["provider_job_id"] == f"easyquery_{job_id.hex}"
+        assert bool(submissions) == (
+            scenario
+            in {
+                "success",
+                "uncertain_submission",
+                "cancel_during_submit",
+                "cancel_running",
+                "grant_revoked_at_publication",
+            }
+        )
+        if submissions:
+            assert submissions[0]["job_id"] == state["provider_job_id"]
+            assert submissions[0]["max_bytes_billed"] == 100 * 10**9
+        snapshots = owner.execute(
+            "SELECT id FROM easyquery.result_snapshots WHERE job_id = %s", (job_id,)
+        ).fetchall()
+        assert len(snapshots) == (1 if scenario == "success" else 0)
+        if snapshots:
+            assert b"9007199254740992" in store.read(snapshots[0][0], tenant_id, user_id, job_id)
+        assert owner.execute(
+            "SELECT active_jobs FROM easyquery.tenant_usage WHERE tenant_id = %s", (tenant_id,)
+        ).fetchone() == (0,)
+    finally:
+        configured_secret_keys.cache_clear()
 
 
 def test_resource_rls_shares_connections_but_keeps_jobs_and_results_private(
@@ -805,6 +1460,13 @@ def test_connection_api_encrypts_and_never_returns_credentials(
             == b"replacement-secret"
         )
         removed = asyncio.run(delete_profile(created.json()["id"]))
+        unused_id = uuid4()
+        owner.execute(
+            "INSERT INTO easyquery.connection_profiles "
+            "(id, tenant_id, owner_id, name, dialect) VALUES (%s, %s, %s, 'unused', 'bigquery')",
+            (unused_id, tenant_id, user_id),
+        )
+        unused_removed = asyncio.run(delete_profile(str(unused_id)))
     finally:
         app.dependency_overrides.clear()
         pool.close()
@@ -813,7 +1475,9 @@ def test_connection_api_encrypts_and_never_returns_credentials(
     assert listed.status_code == 200
     assert denied.status_code == 403
     assert updated.status_code == 204
-    assert removed.status_code == 204
+    assert removed.status_code == 409
+    assert removed.json()["detail"]["code"] == "connection_has_jobs"
+    assert unused_removed.status_code == 204
     assert submitted.status_code == 202
     assert replayed.status_code == 202
     assert submitted.json()["id"] == replayed.json()["id"]
@@ -830,8 +1494,90 @@ def test_connection_api_encrypts_and_never_returns_credentials(
         owner.execute(
             "SELECT 1 FROM easyquery.connection_profiles WHERE id = %s", (profile_id,)
         ).fetchone()
-        is None
+        is not None
     )
+
+
+def test_connection_deletion_preserves_other_users_jobs(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+) -> None:
+    owner, _, app_dsn = database
+    identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="connection-owner",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    other_identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="connection-recipient",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    tenant_id, connection_id, job_id = (uuid4() for _ in range(3))
+    other_id = internal_user_id(other_identity)
+    owner_id = internal_user_id(identity)
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
+        "VALUES (%s, %s, 'member'), (%s, %s, 'member')",
+        (tenant_id, owner_id, tenant_id, other_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.connection_profiles (id, tenant_id, owner_id, name, dialect) "
+        "VALUES (%s, %s, %s, 'shared', 'bigquery')",
+        (connection_id, tenant_id, owner_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.connection_grants (tenant_id, connection_id, user_id, granted_by) "
+        "VALUES (%s, %s, %s, %s)",
+        (tenant_id, connection_id, other_id, owner_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.query_jobs "
+        "(id, tenant_id, owner_id, connection_id, idempotency_key, sql_text, status) "
+        "VALUES (%s, %s, %s, %s, 'shared-job', 'SELECT 1', 'running')",
+        (job_id, tenant_id, other_id, connection_id),
+    )
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    current_identity = [identity]
+    app.dependency_overrides[require_identity] = lambda: current_identity[0]
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            path = f"/api/organizations/{tenant_id}/connections"
+            assert (await client.get(path)).json()[0]["can_manage"] is True
+            current_identity[0] = other_identity
+            assert (await client.get(path)).json()[0]["can_manage"] is False
+            assert (await client.delete(f"{path}/{connection_id}")).status_code == 404
+            current_identity[0] = identity
+            result = await client.delete(
+                f"/api/organizations/{tenant_id}/connections/{connection_id}"
+            )
+            assert result.status_code == 409
+            assert result.json()["detail"]["code"] == "connection_has_jobs"
+
+    try:
+        asyncio.run(exercise())
+        assert owner.execute(
+            "SELECT status FROM easyquery.query_jobs WHERE id = %s", (job_id,)
+        ).fetchone() == ("running",)
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
 
 
 def test_worker_fences_claims_and_never_retries_uncertain_execution(
@@ -1084,14 +1830,14 @@ def test_postgres_worker_renews_active_execution_lease(
 
 
 @pytest.mark.parametrize(
-    "kms_failure",
-    ["none", "connection-secret", "result-encryption"],
+    "failure",
+    ["none", "connection-secret", "result-encryption", "result-storage"],
 )
 def test_postgres_worker_executes_and_publishes_bounded_results(
     database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    kms_failure: Literal["none", "connection-secret", "result-encryption"],
+    failure: Literal["none", "connection-secret", "result-encryption", "result-storage"],
 ) -> None:
     owner, app, _ = database
     tenant_id, user_id, connection_id, job_id = (uuid4() for _ in range(4))
@@ -1155,7 +1901,7 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         def decrypt(self, secret: EncryptedSecret, context: SecretContext) -> bytes:
             raise SecretKeyProviderError("Google Cloud KMS decrypt operation failed")
 
-    if kms_failure == "connection-secret":
+    if failure == "connection-secret":
 
         def unavailable_secret_keys() -> tuple[dict[str, LocalKeyEncryptionKey], str]:
             return {"worker-key": UnavailableSecretKey("worker-key", key)}, "worker-key"
@@ -1200,7 +1946,7 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
 
     result_key = (
         UnavailableResultKey("worker-key", key)
-        if kms_failure == "result-encryption"
+        if failure == "result-encryption"
         else encryption_key
     )
     store = FileResultStore(
@@ -1209,21 +1955,29 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         "worker-key",
         4096,
     )
+    if failure == "result-storage":
+        store.root.mkdir(mode=0o755)
+        store.root.chmod(0o755)
 
     assert run_once(app, app, "worker-test", store)
     job = owner.execute(
         "SELECT status, error_code FROM easyquery.query_jobs WHERE id = %s",
         (job_id,),
     ).fetchone()
-    if kms_failure == "connection-secret":
+    if failure == "connection-secret":
         assert job == ("failed", "connection_secret_unavailable")
         assert connect_args == []
         assert owner.execute(
             "SELECT count(*) FROM easyquery.result_snapshots WHERE job_id = %s",
             (job_id,),
         ).fetchone() == (0,)
-    elif kms_failure == "result-encryption":
-        assert job == ("failed", "result_encryption_unavailable")
+    elif failure in {"result-encryption", "result-storage"}:
+        code = (
+            "result_encryption_unavailable"
+            if failure == "result-encryption"
+            else "result_storage_unavailable"
+        )
+        assert job == ("failed", code)
         assert owner.execute(
             "SELECT count(*) FROM easyquery.result_snapshots WHERE job_id = %s",
             (job_id,),
@@ -1236,7 +1990,7 @@ def test_postgres_worker_executes_and_publishes_bounded_results(
         ).fetchone()
         assert snapshot is not None
         assert store.read(snapshot[0], tenant_id, user_id, job_id).find(b"[101]") >= 0
-    if kms_failure == "connection-secret":
+    if failure == "connection-secret":
         assert connect_args == []
     else:
         assert connect_args[0]["password"] == "source-password"
@@ -1742,6 +2496,12 @@ def test_database_role_bootstrap_uses_least_privilege(
             "SELECT has_table_privilege('easyquery_api', "
             "'easyquery.oidc_login_transactions', 'UPDATE')"
         ).fetchone() == (False,)
+        for role in ("easyquery_api", "easyquery_worker"):
+            assert owner.execute(
+                "SELECT has_column_privilege(%s, 'easyquery.tenant_usage', "
+                "'max_bigquery_bytes', 'UPDATE')",
+                (role,),
+            ).fetchone() == (False,)
         assert owner.execute(
             "SELECT has_function_privilege('easyquery_worker_queue', "
             "'easyquery.fail_revoked_query_job(uuid,uuid,uuid,text,bigint)', 'EXECUTE')"
@@ -1828,11 +2588,11 @@ def test_database_bootstrap_runs_migrations_as_restricted_role(
     owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(test_database)))
     try:
         applied = bootstrap_database(dsn, passwords)
-        assert len(applied) == 6
+        assert set(applied) == {path.stem for path in MIGRATIONS_DIR.glob("*.sql")}
         with psycopg.connect(dsn, autocommit=True) as bootstrapped:
             assert bootstrapped.execute(
                 "SELECT count(*) FROM easyquery.schema_migrations"
-            ).fetchone() == (6,)
+            ).fetchone() == (len(applied),)
             assert bootstrapped.execute(
                 "SELECT has_database_privilege('easyquery_api', current_database(), 'CONNECT')"
             ).fetchone() == (True,)
@@ -1907,11 +2667,130 @@ def test_migrations_are_idempotent_and_reject_history_changes(
     with pytest.raises(ValueError, match="missing or changed"):
         migrate(owner, tmp_path)
     shutil.copy(MIGRATIONS_DIR / migration.name, migration)
-    (tmp_path / "0007_later.sql").write_text("SELECT 1;")
-    assert migrate(owner, tmp_path) == ["0007_later"]
+    next_number = max(int(path.stem[:4]) for path in MIGRATIONS_DIR.glob("*.sql")) + 1
+    later = f"{next_number:04d}_later"
+    (tmp_path / f"{later}.sql").write_text("SELECT 1;")
+    assert migrate(owner, tmp_path) == [later]
     (tmp_path / "0000_earlier.sql").write_text("SELECT 1;")
     with pytest.raises(ValueError, match="out-of-order"):
         migrate(owner, tmp_path)
+
+
+def test_saved_query_upgrade_backfills_history_and_rejects_duplicate_names(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str], tmp_path: Path
+) -> None:
+    owner, _, _ = database
+    test_database = f"eq_upgrade_{uuid4().hex}"
+    role = f"eq_migration_{uuid4().hex}"
+    dsn = make_conninfo(os.environ["EASYQUERY_TEST_DATABASE_URL"], dbname=test_database)
+    owner.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+    owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(test_database)))
+    try:
+        owner.execute(
+            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(test_database), sql.Identifier(role)
+            )
+        )
+        for path in MIGRATIONS_DIR.glob("*.sql"):
+            if path.name < "0007_saved_queries.sql":
+                shutil.copy(path, tmp_path / path.name)
+        tenant_id, user_id, first_id, duplicate_id = (uuid4() for _ in range(4))
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            migrate(conn, tmp_path)
+            conn.execute("RESET ROLE")
+            conn.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+            conn.execute(
+                "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
+                "VALUES (%s, %s, 'member')",
+                (tenant_id, user_id),
+            )
+            conn.execute(
+                "INSERT INTO easyquery.saved_queries VALUES "
+                "(%s, %s, %s, 'same', 'SELECT 1'), (%s, %s, %s, 'same', 'SELECT 2')",
+                (first_id, tenant_id, user_id, duplicate_id, tenant_id, user_id),
+            )
+            shutil.copy(MIGRATIONS_DIR / "0007_saved_queries.sql", tmp_path)
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                migrate(conn, tmp_path)
+            conn.execute("RESET ROLE")
+            assert conn.execute("SELECT count(*) FROM easyquery.saved_queries").fetchone() == (2,)
+            conn.execute("DELETE FROM easyquery.saved_queries WHERE id = %s", (duplicate_id,))
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            assert migrate(conn, tmp_path) == ["0007_saved_queries"]
+            conn.execute("RESET ROLE")
+            assert conn.execute(
+                "SELECT query_id, version, sql_text FROM easyquery.saved_query_versions"
+            ).fetchall() == [(first_id, 1, "SELECT 1")]
+            assert conn.execute(
+                "SELECT relforcerowsecurity FROM pg_class "
+                "WHERE oid = 'easyquery.saved_queries'::regclass"
+            ).fetchone() == (True,)
+    finally:
+        owner.execute(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(test_database))
+        )
+        owner.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def test_connection_job_guard_upgrades_existing_history(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str], tmp_path: Path
+) -> None:
+    owner, _, _ = database
+    test_database = f"eq_upgrade_{uuid4().hex}"
+    role = f"eq_migration_{uuid4().hex}"
+    dsn = make_conninfo(os.environ["EASYQUERY_TEST_DATABASE_URL"], dbname=test_database)
+    owner.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+    owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(test_database)))
+    try:
+        owner.execute(
+            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(test_database), sql.Identifier(role)
+            )
+        )
+        for path in MIGRATIONS_DIR.glob("*.sql"):
+            if path.name < "0009_preserve_connection_jobs.sql":
+                shutil.copy(path, tmp_path / path.name)
+        tenant_id, user_id, connection_id, job_id = (uuid4() for _ in range(4))
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            migrate(conn, tmp_path)
+            conn.execute("RESET ROLE")
+            conn.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+            conn.execute(
+                "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
+                "VALUES (%s, %s, 'member')",
+                (tenant_id, user_id),
+            )
+            conn.execute(
+                "INSERT INTO easyquery.connection_profiles (id, tenant_id, owner_id, name, dialect) "
+                "VALUES (%s, %s, %s, 'existing', 'bigquery')",
+                (connection_id, tenant_id, user_id),
+            )
+            conn.execute(
+                "INSERT INTO easyquery.query_jobs "
+                "(id, tenant_id, owner_id, connection_id, idempotency_key, sql_text, status) "
+                "VALUES (%s, %s, %s, %s, 'existing', 'SELECT 1', 'succeeded')",
+                (job_id, tenant_id, user_id, connection_id),
+            )
+            shutil.copy(MIGRATIONS_DIR / "0009_preserve_connection_jobs.sql", tmp_path)
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            assert migrate(conn, tmp_path) == ["0009_preserve_connection_jobs"]
+            assert migrate(conn, tmp_path) == []
+            conn.execute("RESET ROLE")
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                conn.execute(
+                    "DELETE FROM easyquery.connection_profiles WHERE id = %s", (connection_id,)
+                )
+            assert conn.execute(
+                "SELECT connection_id, status FROM easyquery.query_jobs WHERE id = %s", (job_id,)
+            ).fetchone() == (connection_id, "succeeded")
+    finally:
+        owner.execute(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(test_database))
+        )
+        owner.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
 
 
 def test_migration_failure_rolls_back_all_pending_versions(
@@ -1920,12 +2799,18 @@ def test_migration_failure_rolls_back_all_pending_versions(
     owner, _, _ = database
     for migration in MIGRATIONS_DIR.glob("*.sql"):
         shutil.copy(migration, tmp_path / migration.name)
-    (tmp_path / "0007_create.sql").write_text("CREATE TABLE easyquery.temporary_check (id int);")
-    (tmp_path / "0008_fail.sql").write_text("THIS IS NOT SQL;")
+    migrations = list(MIGRATIONS_DIR.glob("*.sql"))
+    next_number = max(int(path.stem[:4]) for path in migrations) + 1
+    (tmp_path / f"{next_number:04d}_create.sql").write_text(
+        "CREATE TABLE easyquery.temporary_check (id int);"
+    )
+    (tmp_path / f"{next_number + 1:04d}_fail.sql").write_text("THIS IS NOT SQL;")
     with pytest.raises(psycopg.errors.SyntaxError):
         migrate(owner, tmp_path)
     assert owner.execute("SELECT to_regclass('easyquery.temporary_check')").fetchone()[0] is None
-    assert owner.execute("SELECT count(*) FROM easyquery.schema_migrations").fetchone()[0] == 6
+    assert owner.execute("SELECT count(*) FROM easyquery.schema_migrations").fetchone()[0] == len(
+        migrations
+    )
 
 
 def test_operator_can_provision_an_oidc_subject(

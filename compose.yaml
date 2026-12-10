@@ -73,8 +73,10 @@ services:
       EASYQUERY_OIDC_ISSUERS: ${EASYQUERY_OIDC_ISSUERS:-}
       EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: sample-source:5432
       EASYQUERY_ALLOWED_DATABASE_CIDRS: 172.16.0.0/12
+      PGSSLROOTCERT: /run/easyquery/source-ca/ca.crt
     volumes:
       - result-data:/var/lib/easyquery/results
+      - sample-source-ca:/run/easyquery/source-ca:ro
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -121,6 +123,7 @@ services:
     networks:
       - metadata
       - source
+      - provider-egress
 
   frontend:
     build:
@@ -128,6 +131,7 @@ services:
       dockerfile: frontend/Dockerfile
     environment:
       VITE_API_PROXY_TARGET: http://api:8000
+      VITE_ENABLE_WORKSPACE: "true"
     ports:
       - "127.0.0.1:5173:5173"
     depends_on:
@@ -175,6 +179,7 @@ networks:
     internal: true
   source:
     internal: true
+  provider-egress:
 
 volumes:
   metadata-data:

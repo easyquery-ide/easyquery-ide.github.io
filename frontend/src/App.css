@@ -23,3 +23,177 @@ h1 {
   margin-top: 2rem;
   padding-left: 1rem;
 }
+
+main.app-workspace {
+  max-width: none;
+  margin: 0;
+  padding: 1.25rem;
+}
+
+.app-workspace h1 {
+  font-size: 1.8rem;
+}
+
+.app-workspace button,
+.app-workspace input,
+.app-workspace select {
+  font: inherit;
+}
+
+.app-workspace button,
+.app-workspace select,
+.app-workspace input {
+  color: #e4e9f2;
+  background: #202b3d;
+  border: 1px solid #506079;
+  border-radius: 4px;
+  padding: 0.35rem 0.6rem;
+}
+
+.app-workspace button:not(:disabled) {
+  cursor: pointer;
+}
+
+.app-workspace button:disabled {
+  opacity: 0.5;
+}
+
+.app-workspace label {
+  display: block;
+}
+
+.app-workspace label > select {
+  margin: 0 0.75rem;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(15rem, 19rem) minmax(0, 1fr);
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+
+.workspace h2 {
+  font-size: 1.1rem;
+  margin: 0 0 0.5rem;
+}
+
+.workspace-sidebar,
+.workspace-main {
+  min-width: 0;
+}
+
+.workspace-sidebar,
+.workspace-results {
+  background: #172131;
+  border: 1px solid #32425a;
+  border-radius: 6px;
+  padding: 1rem;
+}
+
+.workspace-sidebar select,
+.connection-form input {
+  box-sizing: border-box;
+  display: block;
+  margin: 0 0 0.6rem;
+  width: 100%;
+}
+
+.connection-form {
+  margin-top: 1rem;
+}
+
+.connection-form fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.workspace-sidebar > h2:not(:first-child) {
+  margin-top: 1.5rem;
+}
+
+.connection-form p,
+#editor-help {
+  color: #a9b5c8;
+  font-size: 0.85rem;
+}
+
+.workspace-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.workspace-toolbar h2 {
+  flex: 1;
+}
+
+.workspace-error {
+  color: #ffd1c9;
+}
+
+.sqled-editor {
+  --code-bg: #0e1623;
+  --code-fg: #e4e9f2;
+  --code-cursor: #fff;
+  --code-selection: #345b8b;
+  --code-active-line: #1b2a3d;
+  --code-match: #445e7d;
+  --code-gutter-fg: #9babbe;
+  --code-gutter-bg: #172131;
+  --code-toolbar-bg: #202b3d;
+  --code-border: #506079;
+  --code-search: #554f20;
+  --code-search-current: #8a7628;
+  --font-mono: ui-monospace, monospace;
+  border: 1px solid #506079;
+  height: 20rem;
+  margin-bottom: 1rem;
+}
+
+.sqlh-keyword { color: #afc8ff; }
+.sqlh-string { color: #aad7a4; }
+.sqlh-number { color: #f0bf89; }
+.sqlh-function, .sqlh-type { color: #90d9d2; }
+.sqlh-comment { color: #8d9bac; }
+.sqlh-error { text-decoration: underline wavy #ef8d82; }
+
+.workspace-results pre {
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.result-table {
+  overflow: auto;
+}
+
+.result-table table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.result-table th,
+.result-table td {
+  border: 1px solid #405068;
+  padding: 0.35rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.result-table th small {
+  color: #a9b5c8;
+  display: block;
+  font-weight: normal;
+}
+
+.workspace a {
+  color: #9fc2ff;
+}
+
+@media (max-width: 720px) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+}

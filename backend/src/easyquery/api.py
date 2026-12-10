@@ -1,6 +1,7 @@
 """HTTP API for health and authenticated tenant discovery."""
 
 import base64
+import binascii
 import csv
 import io
 import json
@@ -23,10 +24,25 @@ import psycopg
 from cryptography.exceptions import InvalidTag
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from google.api_core.exceptions import GoogleAPIError
+from google.api_core.retry import Retry
+from google.auth.exceptions import GoogleAuthError
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from easyquery.bigquery_estimates import (
+    CONFIRM_BYTES_THRESHOLD,
+    ESTIMATE_LIFETIME_SECONDS,
+    EstimateReceipt,
+    issue_receipt,
+    maximum_bigquery_bytes,
+    read_receipt,
+    sql_digest,
+)
+from easyquery.catalog import CatalogPage, bigquery_catalog, postgres_catalog
+from easyquery.connectors.bigquery import BigQueryConnector, service_account_credentials
+from easyquery.connectors.postgres import SourceConnectionError, connect_postgres
 from easyquery.egress import DestinationError, approved_addresses, canonical_host
 from easyquery.identity.auth import (
     internal_user_id,
@@ -38,9 +54,17 @@ from easyquery.identity.odn import odn_config, validate_odn_ticket
 from easyquery.identity.oidc import InvalidToken, VerifiedToken
 from easyquery.policy import SqlPolicy
 from easyquery.results import ResultStore, ResultStoreError, configured_result_store
+from easyquery.saved_sql import (
+    KEEP_VERSIONS,
+    MAX_QUERIES_PER_USER,
+    Dialect,
+    normalize_name,
+    tables_in,
+)
 from easyquery.secrets import (
     EncryptedSecret,
     SecretContext,
+    SecretKeyProviderError,
     configured_secret_keys,
 )
 from easyquery.tenancy import (
@@ -116,6 +140,7 @@ class ConnectionView(BaseModel):
     username: str | None
     database_name: str | None
     options: dict[str, object]
+    can_manage: bool
 
 
 class ConnectionSecretUpdate(BaseModel):
@@ -130,12 +155,76 @@ class QueryCreate(BaseModel):
     connection_id: UUID
     sql: str = Field(min_length=1, max_length=100_000)
     idempotency_key: str = Field(min_length=1, max_length=200)
+    estimate_receipt: str | None = Field(default=None, max_length=8192)
+    confirmed: bool = False
+
+
+class BigQueryEstimateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str = Field(min_length=1, max_length=100_000)
+
+
+class BigQueryEstimateView(BaseModel):
+    bytes_processed: int | None
+    maximum_bytes_billed: int
+    confirmation_required: bool
+    receipt: str | None
 
 
 class QueryView(BaseModel):
     id: UUID
     status: str
     error_code: str | None = None
+
+
+class BigQueryProviderStatus(BaseModel):
+    job_id: str
+    status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
+
+
+class SavedQueryCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    sql: str = Field(min_length=1, max_length=100_000)
+    dialect: Dialect
+    connection_id: UUID | None = None
+    description: str = Field(default="", max_length=300)
+
+
+class SavedQueryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    sql: str | None = Field(default=None, min_length=1, max_length=100_000)
+    dialect: Dialect | None = None
+    connection_id: UUID | None = None
+    description: str | None = Field(default=None, max_length=300)
+
+
+class SavedQueryItem(BaseModel):
+    id: UUID
+    name: str
+    description: str
+    connection_id: UUID | None
+    dialect: Dialect
+    tables: list[str]
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    snippet: str
+
+
+class SavedQuery(SavedQueryItem):
+    sql: str
+
+
+class SavedQueryVersion(BaseModel):
+    version: int
+    sql: str
+    saved_at: datetime
 
 
 @asynccontextmanager
@@ -610,6 +699,311 @@ def _approved_host(host: str, port: int) -> str:
     return normalized_host
 
 
+_SAVED_COLUMNS = (
+    "id, name, description, connection_id, dialect, tables, version, "
+    "created_at, updated_at, sql_text"
+)
+
+
+def _saved_query(row: tuple[Any, ...]) -> SavedQuery:
+    query_id, name, description, connection_id, dialect, tables, version, created, updated, text = (
+        row
+    )
+    return SavedQuery(
+        id=query_id,
+        name=name,
+        description=description,
+        connection_id=connection_id,
+        dialect=dialect,
+        tables=tables,
+        version=version,
+        created_at=created,
+        updated_at=updated,
+        snippet=re.sub(r"\s+", " ", text).strip()[:200],
+        sql=text,
+    )
+
+
+def _saved_name(name: str) -> str:
+    try:
+        return normalize_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _check_saved_connection(
+    conn: psycopg.Connection[tuple[Any, ...]], tenant_id: UUID, connection_id: UUID | None
+) -> None:
+    if (
+        connection_id is not None
+        and conn.execute(
+            "SELECT 1 FROM easyquery.connection_profiles WHERE tenant_id = %s AND id = %s",
+            (tenant_id, connection_id),
+        ).fetchone()
+        is None
+    ):
+        raise HTTPException(status_code=404, detail="Connection not found")
+
+
+def _keep_saved_version(
+    conn: psycopg.Connection[tuple[Any, ...]],
+    context: TenantContext,
+    query_id: UUID,
+    version: int,
+    text: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO easyquery.saved_query_versions "
+        "(tenant_id, owner_id, query_id, version, sql_text) VALUES (%s, %s, %s, %s, %s)",
+        (context.tenant_id, context.user_id, query_id, version, text),
+    )
+    conn.execute(
+        "DELETE FROM easyquery.saved_query_versions WHERE query_id = %s AND version <= %s",
+        (query_id, version - KEEP_VERSIONS),
+    )
+
+
+@app.get("/api/organizations/{tenant_id}/saved-queries", response_model=list[SavedQueryItem])
+def list_saved_queries(
+    tenant_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+    q: Annotated[str, Query(max_length=200)] = "",
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[SavedQueryItem]:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            rows = scoped.execute(
+                "SELECT id, name, description, connection_id, dialect, tables, version, "
+                "created_at, updated_at, left(sql_text, 400) FROM easyquery.saved_queries "
+                "WHERE tenant_id = %s AND (name ILIKE %s OR description ILIKE %s "
+                "OR sql_text ILIKE %s) ORDER BY updated_at DESC, id LIMIT %s",
+                (tenant_id, f"%{q.strip()}%", f"%{q.strip()}%", f"%{q.strip()}%", limit),
+            ).fetchall()
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    return [SavedQueryItem(**_saved_query(row).model_dump()) for row in rows]
+
+
+@app.post(
+    "/api/organizations/{tenant_id}/saved-queries",
+    response_model=SavedQuery,
+    status_code=201,
+)
+def create_saved_query(
+    tenant_id: Annotated[UUID, Path()],
+    request: SavedQueryCreate,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> SavedQuery:
+    context = _tenant_context(tenant_id, identity)
+    name = _saved_name(request.name)
+    tables = tables_in(request.sql, request.dialect)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            _check_saved_connection(scoped, tenant_id, request.connection_id)
+            scoped.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                (str(tenant_id), f"saved-sql:{context.user_id}"),
+            )
+            count = scoped.execute(
+                "SELECT count(*) FROM easyquery.saved_queries WHERE tenant_id = %s AND owner_id = %s",
+                (tenant_id, context.user_id),
+            ).fetchone()
+            if count is None:
+                raise HTTPException(status_code=500, detail="Unable to count saved queries")
+            if count[0] >= MAX_QUERIES_PER_USER:
+                raise HTTPException(status_code=409, detail="Saved query limit reached")
+            query_id = uuid4()
+            row = scoped.execute(
+                "INSERT INTO easyquery.saved_queries "
+                "(id, tenant_id, owner_id, name, sql_text, description, dialect, connection_id, tables) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (tenant_id, owner_id, name) DO NOTHING "
+                f"RETURNING {_SAVED_COLUMNS}",
+                (
+                    query_id,
+                    tenant_id,
+                    context.user_id,
+                    name,
+                    request.sql,
+                    request.description.strip(),
+                    request.dialect,
+                    request.connection_id,
+                    tables,
+                ),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=409, detail="A saved query with that name already exists"
+                )
+            _keep_saved_version(scoped, context, query_id, 1, request.sql)
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    return _saved_query(row)
+
+
+@app.get("/api/organizations/{tenant_id}/saved-queries/{query_id}", response_model=SavedQuery)
+def get_saved_query(
+    tenant_id: Annotated[UUID, Path()],
+    query_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> SavedQuery:
+    try:
+        with tenant_transaction(conn, _tenant_context(tenant_id, identity)) as scoped:
+            row = scoped.execute(
+                f"SELECT {_SAVED_COLUMNS} FROM easyquery.saved_queries "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, query_id),
+            ).fetchone()
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    if row is None:
+        raise HTTPException(status_code=404, detail="Saved query not found")
+    return _saved_query(row)
+
+
+@app.put("/api/organizations/{tenant_id}/saved-queries/{query_id}", response_model=SavedQuery)
+def update_saved_query(
+    tenant_id: Annotated[UUID, Path()],
+    query_id: Annotated[UUID, Path()],
+    request: SavedQueryUpdate,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> SavedQuery:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            current = scoped.execute(
+                f"SELECT {_SAVED_COLUMNS} FROM easyquery.saved_queries "
+                "WHERE tenant_id = %s AND id = %s FOR UPDATE",
+                (tenant_id, query_id),
+            ).fetchone()
+            if current is None:
+                raise HTTPException(status_code=404, detail="Saved query not found")
+            previous = _saved_query(current)
+            if previous.version != request.version:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "version_conflict",
+                        "message": "This query was saved elsewhere.",
+                        "version": previous.version,
+                    },
+                )
+            if "connection_id" in request.model_fields_set:
+                _check_saved_connection(scoped, tenant_id, request.connection_id)
+            name = _saved_name(request.name) if request.name is not None else previous.name
+            text = request.sql if request.sql is not None else previous.sql
+            dialect = request.dialect if request.dialect is not None else previous.dialect
+            connection_id = (
+                request.connection_id
+                if "connection_id" in request.model_fields_set
+                else previous.connection_id
+            )
+            description = (
+                request.description.strip()
+                if request.description is not None
+                else previous.description
+            )
+            changed = (
+                name != previous.name
+                or text != previous.sql
+                or dialect != previous.dialect
+                or connection_id != previous.connection_id
+                or description != previous.description
+            )
+            version = previous.version + changed
+            row = scoped.execute(
+                "UPDATE easyquery.saved_queries SET name = %s, sql_text = %s, dialect = %s, "
+                "description = %s, connection_id = %s, tables = %s, version = %s, updated_at = now() "
+                f"WHERE tenant_id = %s AND id = %s RETURNING {_SAVED_COLUMNS}",
+                (
+                    name,
+                    text,
+                    dialect,
+                    description,
+                    connection_id,
+                    tables_in(text, dialect),
+                    version,
+                    tenant_id,
+                    query_id,
+                ),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Saved query not found")
+            if version != previous.version:
+                _keep_saved_version(scoped, context, query_id, version, text)
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409, detail="A saved query with that name already exists"
+        ) from None
+    return _saved_query(row)
+
+
+@app.delete("/api/organizations/{tenant_id}/saved-queries/{query_id}", status_code=204)
+def delete_saved_query(
+    tenant_id: Annotated[UUID, Path()],
+    query_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> None:
+    try:
+        with tenant_transaction(conn, _tenant_context(tenant_id, identity)) as scoped:
+            deleted = scoped.execute(
+                "DELETE FROM easyquery.saved_queries WHERE tenant_id = %s AND id = %s",
+                (tenant_id, query_id),
+            )
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    if not deleted.rowcount:
+        raise HTTPException(status_code=404, detail="Saved query not found")
+
+
+@app.get(
+    "/api/organizations/{tenant_id}/saved-queries/{query_id}/versions",
+    response_model=list[SavedQueryVersion],
+)
+def list_saved_query_versions(
+    tenant_id: Annotated[UUID, Path()],
+    query_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> list[SavedQueryVersion]:
+    try:
+        with tenant_transaction(conn, _tenant_context(tenant_id, identity)) as scoped:
+            exists = scoped.execute(
+                "SELECT 1 FROM easyquery.saved_queries WHERE tenant_id = %s AND id = %s",
+                (tenant_id, query_id),
+            ).fetchone()
+            if exists is None:
+                raise HTTPException(status_code=404, detail="Saved query not found")
+            rows = scoped.execute(
+                "SELECT version, sql_text, saved_at FROM easyquery.saved_query_versions "
+                "WHERE tenant_id = %s AND query_id = %s ORDER BY version DESC",
+                (tenant_id, query_id),
+            ).fetchall()
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    return [SavedQueryVersion(version=row[0], sql=row[1], saved_at=row[2]) for row in rows]
+
+
 @app.get(
     "/api/organizations/{tenant_id}/connections",
     response_model=list[ConnectionView],
@@ -625,11 +1019,12 @@ def list_connections(
         with tenant_transaction(conn, context) as scoped:
             rows = scoped.execute(
                 """
-                SELECT id, name, dialect, host, port, username, database_name, options
+                SELECT id, name, dialect, host, port, username, database_name, options,
+                       owner_id = %s AS can_manage
                 FROM easyquery.connection_profiles
                 ORDER BY name, id LIMIT %s
                 """,
-                (limit,),
+                (context.user_id, limit),
             ).fetchall()
     except TenantAccessDenied:
         raise HTTPException(
@@ -692,7 +1087,7 @@ def create_connection(
                     (id, tenant_id, owner_id, name, dialect, host, port, username,
                      database_name, options, secret_key_id, secret_wrapped_key, secret_ciphertext)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, name, dialect, host, port, username, database_name, options
+                RETURNING id, name, dialect, host, port, username, database_name, options, true
                 """,
                 (
                     connection_id,
@@ -782,6 +1177,13 @@ def delete_connection(
     context = _tenant_context(tenant_id, identity)
     try:
         with tenant_transaction(conn, context) as scoped:
+            owner = scoped.execute(
+                "SELECT id FROM easyquery.connection_profiles "
+                "WHERE tenant_id = %s AND id = %s AND owner_id = %s",
+                (tenant_id, connection_id, context.user_id),
+            ).fetchone()
+            if owner is None:
+                raise HTTPException(status_code=404, detail="Connection not found")
             active = scoped.execute(
                 "SELECT count(*) FROM easyquery.query_jobs WHERE connection_id = %s "
                 "AND status IN ('queued', 'submitting', 'running', 'cancel_requested')",
@@ -803,8 +1205,314 @@ def delete_connection(
         raise HTTPException(
             status_code=403, detail="Active organization membership required"
         ) from None
+    except psycopg.errors.ForeignKeyViolation:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "connection_has_jobs",
+                "message": "Connection cannot be deleted while query history exists",
+            },
+        ) from None
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Connection not found")
+
+
+def _enforce_query_rate_limit(
+    scoped: psycopg.Connection[tuple[Any, ...]], context: TenantContext
+) -> None:
+    rate_limit = scoped.execute(
+        """
+        INSERT INTO easyquery.tenant_user_limits (tenant_id, user_id)
+        VALUES (%s, %s)
+        ON CONFLICT (tenant_id, user_id) DO UPDATE
+        SET request_count = CASE
+                WHEN easyquery.tenant_user_limits.window_started_at
+                     <= now() - interval '1 minute' THEN 1
+                ELSE easyquery.tenant_user_limits.request_count + 1
+            END,
+            window_started_at = CASE
+                WHEN easyquery.tenant_user_limits.window_started_at
+                     <= now() - interval '1 minute' THEN now()
+                ELSE easyquery.tenant_user_limits.window_started_at
+            END
+        WHERE easyquery.tenant_user_limits.window_started_at <= now() - interval '1 minute'
+           OR easyquery.tenant_user_limits.request_count < 60
+        RETURNING request_count
+        """,
+        (context.tenant_id, context.user_id),
+    ).fetchone()
+    if rate_limit is None:
+        raise HTTPException(
+            status_code=429,
+            detail={"code": "request_rate_limit", "message": "Query request limit reached"},
+        )
+
+
+@app.get("/api/organizations/{tenant_id}/connections/{connection_id}/catalog")
+def get_catalog(
+    tenant_id: Annotated[UUID, Path()],
+    connection_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+    path: Annotated[list[str] | None, Query()] = None,
+    page_token: Annotated[str | None, Query(max_length=2048)] = None,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> CatalogPage:
+    context = _tenant_context(tenant_id, identity)
+    if path and (len(path) > 2 or any(len(part) > 256 for part in path)):
+        raise HTTPException(status_code=422, detail="Invalid catalog path")
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            profile = scoped.execute(
+                "SELECT owner_id, dialect, host, port, database_name, username, options, "
+                "secret_key_id, secret_wrapped_key, secret_ciphertext, updated_at "
+                "FROM easyquery.connection_profiles WHERE tenant_id = %s AND id = %s",
+                (tenant_id, connection_id),
+            ).fetchone()
+            if profile is None:
+                raise HTTPException(status_code=404, detail="Connection not found")
+            _enforce_query_rate_limit(scoped, context)
+        (
+            owner,
+            dialect,
+            host,
+            port,
+            database,
+            username,
+            options,
+            key_id,
+            wrapped,
+            ciphertext,
+            version,
+        ) = profile
+        if (
+            dialect not in {"postgres", "bigquery"}
+            or not isinstance(options, dict)
+            or not isinstance(key_id, str)
+            or not isinstance(wrapped, bytes)
+            or not isinstance(ciphertext, bytes)
+        ):
+            raise HTTPException(status_code=503, detail="Connection configuration is invalid")
+        try:
+            keys, _ = configured_secret_keys()
+            key = keys.get(key_id)
+            if key is None:
+                raise ValueError("connection key unavailable")
+            secret = key.decrypt(
+                EncryptedSecret(key_id, wrapped, ciphertext),
+                SecretContext(tenant_id, owner, dialect, "database-connection"),
+            ).decode("utf-8")
+        except (InvalidTag, SecretKeyProviderError, UnicodeDecodeError, RuntimeError, ValueError):
+            raise HTTPException(
+                status_code=503, detail="Connection secret is unavailable"
+            ) from None
+        try:
+            if dialect == "postgres":
+                patterns = options.get("allowed_objects")
+                if (
+                    not isinstance(host, str)
+                    or type(port) is not int
+                    or not isinstance(database, str)
+                    or not isinstance(username, str)
+                    or not isinstance(patterns, list)
+                    or any(not isinstance(item, str) for item in patterns)
+                ):
+                    raise HTTPException(
+                        status_code=503, detail="Connection configuration is invalid"
+                    )
+                source = connect_postgres(
+                    host=host,
+                    port=port,
+                    database=database,
+                    username=username,
+                    password=secret,
+                    timeout_seconds=10,
+                    endpoints=os.environ.get("EASYQUERY_ALLOWED_DATABASE_ENDPOINTS", ""),
+                    cidrs=os.environ.get("EASYQUERY_ALLOWED_DATABASE_CIDRS", ""),
+                )
+                try:
+                    result = postgres_catalog(source, patterns, path or [], page_token, page_size)
+                finally:
+                    source.close()
+            else:
+                project, billing, location, datasets = (
+                    options.get("project_id"),
+                    options.get("billing_project"),
+                    options.get("location"),
+                    options.get("datasets"),
+                )
+                if (
+                    not isinstance(project, str)
+                    or not isinstance(billing, str)
+                    or not isinstance(location, str)
+                    or not isinstance(datasets, list)
+                    or any(not isinstance(item, str) for item in datasets)
+                ):
+                    raise HTTPException(
+                        status_code=503, detail="Connection configuration is invalid"
+                    )
+                try:
+                    credentials = service_account_credentials(secret)
+                except (GoogleAuthError, TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=503, detail="Connection secret is invalid"
+                    ) from None
+                connector = BigQueryConnector(billing, location, credentials)
+                try:
+                    result = bigquery_catalog(
+                        connector.client, project, datasets, path or [], page_token, page_size
+                    )
+                finally:
+                    connector.close()
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="Invalid or unauthorized catalog path"
+            ) from None
+        except (
+            DestinationError,
+            SourceConnectionError,
+            psycopg.Error,
+            GoogleAPIError,
+            GoogleAuthError,
+            TimeoutError,
+        ):
+            raise HTTPException(status_code=502, detail="Source catalog request failed") from None
+        with tenant_transaction(conn, context) as scoped:
+            current = scoped.execute(
+                "SELECT updated_at FROM easyquery.connection_profiles WHERE tenant_id = %s AND id = %s",
+                (tenant_id, connection_id),
+            ).fetchone()
+            if current is None or current[0] != version:
+                raise HTTPException(status_code=409, detail="Connection changed; refresh catalog")
+        return result
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+
+
+@app.post(
+    "/api/organizations/{tenant_id}/connections/{connection_id}/estimate",
+    response_model=BigQueryEstimateView,
+)
+def estimate_bigquery(
+    tenant_id: Annotated[UUID, Path()],
+    connection_id: Annotated[UUID, Path()],
+    request: BigQueryEstimateRequest,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> BigQueryEstimateView:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            profile = scoped.execute(
+                "SELECT owner_id, dialect, options, secret_key_id, secret_wrapped_key, "
+                "secret_ciphertext, updated_at FROM easyquery.connection_profiles "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, connection_id),
+            ).fetchone()
+            if profile is None:
+                raise HTTPException(status_code=404, detail="Connection not found")
+            owner, dialect, options, key_id, wrapped, ciphertext, updated_at = profile
+            if dialect != "bigquery":
+                raise HTTPException(status_code=422, detail="A BigQuery connection is required")
+            if (
+                not isinstance(options, dict)
+                or not isinstance(options.get("project_id"), str)
+                or not isinstance(options.get("billing_project"), str)
+                or not isinstance(options.get("location"), str)
+                or not isinstance(options.get("datasets"), list)
+                or any(not isinstance(item, str) for item in options["datasets"])
+            ):
+                raise HTTPException(status_code=503, detail="Connection configuration is invalid")
+            decision = SqlPolicy(
+                dialect="bigquery",
+                allowed_objects=frozenset(
+                    f"{options['project_id']}.{dataset}.*" for dataset in options["datasets"]
+                ),
+            ).validate(request.sql)
+            if not decision.allowed:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "sql_policy_denied", "message": decision.reason},
+                )
+            cap = maximum_bigquery_bytes(scoped, context)
+            _enforce_query_rate_limit(scoped, context)
+        if (
+            not isinstance(key_id, str)
+            or not isinstance(wrapped, bytes)
+            or not isinstance(ciphertext, bytes)
+        ):
+            raise HTTPException(status_code=503, detail="Connection secret is unavailable")
+        try:
+            keys, _ = configured_secret_keys()
+            key = keys.get(key_id)
+            if key is None:
+                raise ValueError("connection key unavailable")
+            secret = key.decrypt(
+                EncryptedSecret(key_id, wrapped, ciphertext),
+                SecretContext(tenant_id, owner, "bigquery", "database-connection"),
+            ).decode("utf-8")
+            connector = BigQueryConnector(
+                options["billing_project"], options["location"], service_account_credentials(secret)
+            )
+            try:
+                estimate = connector.estimate(request.sql)
+            finally:
+                connector.close()
+            if estimate == 0 and decision.tables:
+                estimate = None
+        except (
+            InvalidTag,
+            SecretKeyProviderError,
+            UnicodeDecodeError,
+            RuntimeError,
+            ValueError,
+        ):
+            raise HTTPException(
+                status_code=503, detail="Connection secret is unavailable"
+            ) from None
+        except (GoogleAPIError, GoogleAuthError, TimeoutError):
+            raise HTTPException(status_code=502, detail="BigQuery estimate failed") from None
+        with tenant_transaction(conn, context) as scoped:
+            current = scoped.execute(
+                "SELECT updated_at FROM easyquery.connection_profiles "
+                "WHERE tenant_id = %s AND id = %s AND dialect = 'bigquery'",
+                (tenant_id, connection_id),
+            ).fetchone()
+            if current is None or current[0] != updated_at:
+                raise HTTPException(status_code=409, detail="Connection changed; estimate again")
+            if maximum_bigquery_bytes(scoped, context) != cap:
+                raise HTTPException(status_code=409, detail="Billing limit changed; estimate again")
+        receipt = None
+        if estimate is not None and estimate <= cap:
+            try:
+                receipt = issue_receipt(
+                    context,
+                    EstimateReceipt(
+                        connection_id,
+                        updated_at,
+                        sql_digest(request.sql),
+                        estimate,
+                        cap,
+                        int(time.time()) + ESTIMATE_LIFETIME_SECONDS,
+                    ),
+                )
+            except (SecretKeyProviderError, RuntimeError, ValueError):
+                raise HTTPException(
+                    status_code=503, detail="Estimate receipt unavailable"
+                ) from None
+        return BigQueryEstimateView(
+            bytes_processed=estimate,
+            maximum_bytes_billed=cap,
+            confirmation_required=estimate is not None
+            and (bool(decision.tables) or estimate > CONFIRM_BYTES_THRESHOLD),
+            receipt=receipt,
+        )
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
 
 
 @app.post(
@@ -822,13 +1530,13 @@ def submit_query(
     try:
         with tenant_transaction(conn, context) as scoped:
             profile = scoped.execute(
-                "SELECT dialect, options FROM easyquery.connection_profiles "
+                "SELECT dialect, options, updated_at FROM easyquery.connection_profiles "
                 "WHERE tenant_id = %s AND id = %s",
                 (tenant_id, request.connection_id),
             ).fetchone()
             if profile is None:
                 raise HTTPException(status_code=404, detail="Connection not found")
-            dialect, options = profile
+            dialect, options, profile_updated_at = profile
             allowed_objects = options.get("allowed_objects", [])
             if dialect == "bigquery":
                 allowed_objects = [
@@ -863,34 +1571,51 @@ def submit_query(
                         },
                     )
                 return QueryView(id=existing[0], status=existing[3], error_code=existing[4])
-            rate_limit = scoped.execute(
-                """
-                    INSERT INTO easyquery.tenant_user_limits
-                        (tenant_id, user_id)
-                    VALUES (%s, %s)
-                    ON CONFLICT (tenant_id, user_id) DO UPDATE
-                    SET request_count = CASE
-                            WHEN easyquery.tenant_user_limits.window_started_at
-                                 <= now() - interval '1 minute' THEN 1
-                            ELSE easyquery.tenant_user_limits.request_count + 1
-                        END,
-                        window_started_at = CASE
-                            WHEN easyquery.tenant_user_limits.window_started_at
-                                 <= now() - interval '1 minute' THEN now()
-                            ELSE easyquery.tenant_user_limits.window_started_at
-                        END
-                    WHERE easyquery.tenant_user_limits.window_started_at
-                              <= now() - interval '1 minute'
-                       OR easyquery.tenant_user_limits.request_count < 60
-                    RETURNING request_count
-                    """,
-                (tenant_id, context.user_id),
-            ).fetchone()
-            if rate_limit is None:
-                raise HTTPException(
-                    status_code=429,
-                    detail={"code": "request_rate_limit", "message": "Query request limit reached"},
-                )
+            bigquery_state: dict[str, object] = {}
+            if dialect == "bigquery":
+                if request.estimate_receipt is None:
+                    raise HTTPException(
+                        status_code=409, detail="A current BigQuery estimate is required"
+                    )
+                try:
+                    receipt = read_receipt(context, request.estimate_receipt)
+                except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=409, detail="Estimate is invalid or expired; estimate again"
+                    ) from None
+                except (SecretKeyProviderError, RuntimeError):
+                    raise HTTPException(
+                        status_code=503, detail="Estimate receipt unavailable"
+                    ) from None
+                cap = maximum_bigquery_bytes(scoped, context)
+                if (
+                    receipt.connection_id != request.connection_id
+                    or receipt.profile_updated_at != profile_updated_at
+                    or receipt.sql_digest != sql_digest(request.sql)
+                    or receipt.maximum_bytes_billed != cap
+                    or receipt.bytes_processed > cap
+                    or (receipt.bytes_processed == 0 and bool(decision.tables))
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="Query or connection changed; estimate again"
+                    )
+                if (
+                    decision.tables or receipt.bytes_processed > CONFIRM_BYTES_THRESHOLD
+                ) and not request.confirmed:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "confirmation_required",
+                            "message": "Confirm the estimated scan before running",
+                        },
+                    )
+                bigquery_state = {
+                    "estimated_bytes": receipt.bytes_processed,
+                    "maximum_bytes_billed": receipt.maximum_bytes_billed,
+                    "profile_updated_at": receipt.profile_updated_at.isoformat(),
+                    "estimate_expires_at": receipt.expires_at,
+                }
+            _enforce_query_rate_limit(scoped, context)
             quota_row = scoped.execute(
                 "SELECT count(*) FROM easyquery.query_jobs "
                 "WHERE owner_id = %s AND status IN "
@@ -947,6 +1672,7 @@ def submit_query(
                             "byte_limit": 16 * 1024 * 1024,
                             "timeout_seconds": 300,
                             "validated_tables": list(decision.tables),
+                            **bigquery_state,
                         }
                     ),
                 ),
@@ -1013,6 +1739,124 @@ def get_query(
     if row is None:
         raise HTTPException(status_code=404, detail="Query job not found")
     return QueryView(id=row[0], status=row[1], error_code=row[2])
+
+
+@app.get(
+    "/api/organizations/{tenant_id}/queries/{job_id}/provider-status",
+    response_model=BigQueryProviderStatus,
+)
+def get_bigquery_provider_status(
+    tenant_id: Annotated[UUID, Path()],
+    job_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> BigQueryProviderStatus:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            row = scoped.execute(
+                """
+                SELECT j.status, j.state, p.owner_id, p.options, p.updated_at,
+                       p.secret_key_id, p.secret_wrapped_key, p.secret_ciphertext
+                FROM easyquery.query_jobs j
+                JOIN easyquery.connection_profiles p
+                  ON p.tenant_id = j.tenant_id AND p.id = j.connection_id
+                WHERE j.tenant_id = %s AND j.id = %s AND p.dialect = 'bigquery'
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="BigQuery job not found")
+            status, state, owner, options, updated_at, key_id, wrapped, ciphertext = row
+            provider_id = f"easyquery_{job_id.hex}"
+            if (
+                status != "unknown"
+                or not isinstance(state, dict)
+                or state.get("provider_job_id") != provider_id
+            ):
+                raise HTTPException(status_code=409, detail="No uncertain BigQuery job to check")
+            _enforce_query_rate_limit(scoped, context)
+        if (
+            not isinstance(options, dict)
+            or not isinstance(options.get("billing_project"), str)
+            or not isinstance(options.get("location"), str)
+            or not isinstance(key_id, str)
+            or not isinstance(wrapped, bytes)
+            or not isinstance(ciphertext, bytes)
+        ):
+            raise HTTPException(status_code=503, detail="Connection configuration is invalid")
+        try:
+            keys, _ = configured_secret_keys()
+            key = keys.get(key_id)
+            if key is None:
+                raise ValueError("connection key unavailable")
+            secret = key.decrypt(
+                EncryptedSecret(key_id, wrapped, ciphertext),
+                SecretContext(tenant_id, owner, "bigquery", "database-connection"),
+            ).decode("utf-8")
+            connector = BigQueryConnector(
+                options["billing_project"], options["location"], service_account_credentials(secret)
+            )
+        except (
+            InvalidTag,
+            GoogleAuthError,
+            SecretKeyProviderError,
+            UnicodeDecodeError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ):
+            raise HTTPException(
+                status_code=503, detail="Connection secret is unavailable"
+            ) from None
+        try:
+            provider_job = connector.client.get_job(
+                provider_id, location=options["location"], retry=Retry(deadline=10), timeout=10
+            )
+            if provider_job.state == "PENDING":
+                provider_status: Literal[
+                    "pending", "running", "succeeded", "failed", "cancelled"
+                ] = "pending"
+            elif provider_job.state == "RUNNING":
+                provider_status = "running"
+            elif provider_job.state == "DONE":
+                error = provider_job.error_result
+                if error is None:
+                    provider_status = "succeeded"
+                elif error.get("reason") == "stopped":
+                    provider_status = "cancelled"
+                else:
+                    provider_status = "failed"
+            else:
+                raise HTTPException(
+                    status_code=502, detail="BigQuery returned an unknown job state"
+                )
+        except (GoogleAPIError, GoogleAuthError, TimeoutError):
+            raise HTTPException(
+                status_code=502, detail="Unable to check BigQuery job status"
+            ) from None
+        finally:
+            connector.close()
+        with tenant_transaction(conn, context) as scoped:
+            current = scoped.execute(
+                """
+                SELECT j.status, p.updated_at
+                FROM easyquery.query_jobs j
+                JOIN easyquery.connection_profiles p
+                  ON p.tenant_id = j.tenant_id AND p.id = j.connection_id
+                WHERE j.tenant_id = %s AND j.id = %s
+                """,
+                (tenant_id, job_id),
+            ).fetchone()
+            if current is None or current[0] != "unknown" or current[1] != updated_at:
+                raise HTTPException(
+                    status_code=409, detail="Job or connection changed; check again"
+                )
+        return BigQueryProviderStatus(job_id=provider_id, status=provider_status)
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
 
 
 def _read_result_snapshot(

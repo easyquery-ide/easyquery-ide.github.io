@@ -218,30 +218,33 @@ class FileResultStore:
             raise ValueError("snapshot exceeds the configured byte limit")
         context = SecretContext(tenant_id, owner_id, "result-snapshot", str(job_id))
         data = _encode_encrypted_snapshot(payload, context, self.keys, self.active_key_id)
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.root.stat().st_mode & 0o077:
-            raise PermissionError(
-                "result directory permissions must not allow group or other access"
-            )
-        temp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=self.root, prefix=".easyquery-", delete=False
-            ) as file:
-                temp_path = Path(file.name)
-                os.chmod(temp_path, 0o600)
-                file.write(data)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temp_path, self._path(snapshot_id))
-            directory_fd = os.open(self.root, os.O_RDONLY)
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.root.stat().st_mode & 0o077:
+                raise ResultStoreError(
+                    "result directory permissions must not allow group or other access"
+                )
+            temp_path: Path | None = None
             try:
-                os.fsync(directory_fd)
+                with tempfile.NamedTemporaryFile(
+                    dir=self.root, prefix=".easyquery-", delete=False
+                ) as file:
+                    temp_path = Path(file.name)
+                    os.chmod(temp_path, 0o600)
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temp_path, self._path(snapshot_id))
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
             finally:
-                os.close(directory_fd)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise ResultStoreError("Unable to write the filesystem result snapshot") from exc
         return len(data)
 
     def read(
@@ -253,14 +256,22 @@ class FileResultStore:
     ) -> bytes:
         path = self._path(snapshot_id)
         maximum_file_size = self.max_bytes + _MAX_KEY_ID_BYTES + 4096
-        if path.stat().st_size > maximum_file_size:
-            raise ValueError("stored snapshot exceeds the configured byte limit")
-        data = path.read_bytes()
+        try:
+            if path.stat().st_size > maximum_file_size:
+                raise ValueError("stored snapshot exceeds the configured byte limit")
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ResultStoreError("Unable to read the filesystem result snapshot") from exc
         context = SecretContext(tenant_id, owner_id, "result-snapshot", str(job_id))
         return _decode_encrypted_snapshot(data, context, self.keys, self.max_bytes)
 
     def delete(self, snapshot_id: UUID) -> None:
-        self._path(snapshot_id).unlink(missing_ok=True)
+        try:
+            self._path(snapshot_id).unlink(missing_ok=True)
+        except OSError as exc:
+            raise ResultStoreError("Unable to delete the filesystem result snapshot") from exc
 
     def _path(self, snapshot_id: UUID) -> Path:
         return self.root / snapshot_id.hex

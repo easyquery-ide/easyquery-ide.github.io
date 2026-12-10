@@ -1,16 +1,13 @@
 """Pinned-IP PostgreSQL connections and bounded, read-only result streaming."""
 
-import base64
-import math
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, time
-from decimal import Decimal
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import psycopg
 
+from easyquery.connectors.values import json_value as _json_value
 from easyquery.egress import approved_addresses, canonical_host
 
 
@@ -110,23 +107,3 @@ def stream_query(
             raise SourceQueryError("PostgreSQL query returned an unsupported value") from None
         finally:
             cursor.close()
-
-
-def _json_value(value: object) -> object:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat()
-    if isinstance(value, UUID):
-        return str(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return base64.b64encode(bytes(value)).decode("ascii")
-    if isinstance(value, Mapping):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    raise TypeError(f"unsupported PostgreSQL result type: {type(value).__name__}")
