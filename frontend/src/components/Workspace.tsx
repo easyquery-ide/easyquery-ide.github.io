@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import SqlEditor, { type EditorStatus, type SqlSchema } from './SqlEditor'
 import CatalogExplorer from './CatalogExplorer'
+import EditorResizer from './EditorResizer'
+import ResultChart from './ResultChart'
+import AiChat from './AiChat'
 import { message, request } from '../lib/api'
 import { suggestName } from '../lib/savedSql'
+import { formatSql } from '../lib/sqlFormat'
 
 type Connection = {
   id: string
   name: string
   dialect: 'postgres' | 'bigquery'
   can_manage: boolean
+  options?: { project_id?: string }
 }
 type Job = { id: string; status: string; error_code: string | null; elapsed_ms?: number }
 type ProviderStatus = { job_id: string; status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' }
@@ -24,6 +29,11 @@ type Result = {
   row_count: number
   truncated: boolean
   has_more: boolean
+}
+type ResultProfile = {
+  row_count: number
+  truncated: boolean
+  fields: { index: number; name: string; type: string; null_count: number; distinct_values: number }[]
 }
 
 const activeStatuses = new Set(['queued', 'submitting', 'running', 'cancel_requested'])
@@ -62,6 +72,7 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
   const [loadingVersions, setLoadingVersions] = useState(false)
   const [versions, setVersions] = useState<SavedVersion[] | null>(null)
   const [editorStatus, setEditorStatus] = useState<EditorStatus | null>(null)
+  const [editorHeight, setEditorHeight] = useState(220)
   const [job, setJob] = useState<Job | null>(null)
   const [jobDialect, setJobDialect] = useState<'postgres' | 'bigquery' | null>(null)
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -73,7 +84,12 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
   const [cancelling, setCancelling] = useState(false)
   const [pollError, setPollError] = useState('')
   const [offset, setOffset] = useState(0)
+  const [sort, setSort] = useState<{ index: number; direction: 'asc' | 'desc' } | null>(null)
   const [resultAttempt, setResultAttempt] = useState(0)
+  const [resultsTab, setResultsTab] = useState<'results' | 'fields' | 'profile' | 'chart' | 'details'>('results')
+  const [profileAttempt, setProfileAttempt] = useState(0)
+  const [loadedProfile, setLoadedProfile] = useState<{ key: string; data: ResultProfile | null; error: string } | null>(null)
+  const [copyStatus, setCopyStatus] = useState<{ key: string; text: string } | null>(null)
   const [loadedResult, setLoadedResult] = useState<{ key: string; data: Result | null } | null>(null)
   const pendingSubmission = useRef<{ connectionId: string; sql: string; key: string } | null>(null)
   const latestEditor = useRef({ sql: '', from: 0, to: 0 })
@@ -89,14 +105,28 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
     ? sql !== openFile.sql || savedName !== openFile.name || connectionChanged
     : !!sql || !!savedName
   const jobId = job?.id
-  const resultKey = job?.status === 'succeeded' ? `${job.id}:${offset}:${resultAttempt}` : null
+  const resultKey = job?.status === 'succeeded' ? JSON.stringify([job.id, offset, resultAttempt, sort]) : null
+  const sortIndex = sort?.index
+  const sortDirection = sort?.direction
   const result = resultKey && loadedResult?.key === resultKey ? loadedResult.data : null
   const resultLoading = resultKey !== null && loadedResult?.key !== resultKey
   const resultFailed = resultKey !== null && loadedResult?.key === resultKey && loadedResult.data === null
+  const profileKey = job?.status === 'succeeded' && resultsTab === 'profile' ? `${job.id}:${profileAttempt}` : null
+  const profile = profileKey && loadedProfile?.key === profileKey ? loadedProfile : null
+  const profileData = profile?.data
 
   function updateSql(value: string) {
     latestEditor.current.sql = value
     setSql(value)
+  }
+
+  function formatEditor() {
+    try {
+      updateSql(formatSql(sql, connection?.dialect ?? openFile?.dialect ?? 'postgres'))
+      setError('')
+    } catch (err) {
+      setError(`Unable to format SQL: ${message(err)}`)
+    }
   }
 
   function updateEditorStatus(status: EditorStatus) {
@@ -155,7 +185,12 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
   useEffect(() => {
     if (!jobId || !resultKey) return
     const controller = new AbortController()
-    request<Result>(`${base}/queries/${encodeURIComponent(jobId)}/rows?offset=${offset}&limit=${pageSize}`, { signal: controller.signal })
+    const params = new URLSearchParams({ offset: String(offset), limit: String(pageSize) })
+    if (sortIndex !== undefined && sortDirection) {
+      params.set('sort_index', String(sortIndex))
+      params.set('sort_direction', sortDirection)
+    }
+    request<Result>(`${base}/queries/${encodeURIComponent(jobId)}/rows?${params}`, { signal: controller.signal })
       .then((data) => setLoadedResult({ key: resultKey, data }))
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
@@ -164,7 +199,18 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
         }
       })
     return () => controller.abort()
-  }, [base, jobId, resultKey, offset])
+  }, [base, jobId, resultKey, offset, sortIndex, sortDirection])
+
+  useEffect(() => {
+    if (!jobId || !profileKey) return
+    const controller = new AbortController()
+    request<ResultProfile>(`${base}/queries/${encodeURIComponent(jobId)}/profile`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setLoadedProfile({ key: profileKey, data, error: '' }) })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setLoadedProfile({ key: profileKey, data: null, error: message(err) })
+      })
+    return () => controller.abort()
+  }, [base, jobId, profileKey])
 
   async function createConnection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -402,6 +448,9 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
     setSubmitting(true)
     setError('')
     setOffset(0)
+    setSort(null)
+    setResultsTab('results')
+    setCopyStatus(null)
     if (pendingSubmission.current?.connectionId !== connectionId || pendingSubmission.current.sql !== text) {
       pendingSubmission.current = { connectionId, sql: text, key: crypto.randomUUID() }
     }
@@ -503,6 +552,21 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
     }
   }
 
+  async function copyResultPage() {
+    if (!result || !resultKey) return
+    const clean = (value: unknown) => value == null ? '' : cell(value).replace(/[\t\r\n]+/g, ' ')
+    const text = [
+      result.schema.map((column) => clean(column.name)).join('\t'),
+      ...result.rows.map((row) => row.map(clean).join('\t')),
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopyStatus({ key: resultKey, text: 'Current page copied.' })
+    } catch (err) {
+      setCopyStatus({ key: resultKey, text: `Unable to copy the current page: ${message(err)}` })
+    }
+  }
+
   return (
     <section className="workspace" aria-label="SQL workspace" onKeyDown={(event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -589,7 +653,14 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
             if (!event.currentTarget.open) setCatalogSchema(null)
           }}>
             <summary>Browse database catalog</summary>
-            {catalogOpen && <CatalogExplorer key={catalogKey} base={base} connectionId={connection.id} onSchema={updateCatalogSchema} />}
+            {catalogOpen && <CatalogExplorer
+              key={catalogKey} base={base} connectionId={connection.id} dialect={connection.dialect}
+              project={connection.options?.project_id ?? null} onSchema={updateCatalogSchema}
+              profileDisabled={estimating || !!approval || openingSql}
+              onPrepareProfile={(text) => {
+                if (!sql || window.confirm('Replace the current editor SQL with the profile query?')) updateSql(text)
+              }}
+            />}
           </details>
         )}
         <h2>Saved SQL</h2>
@@ -636,6 +707,7 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
             {connection ? (connection.dialect === 'postgres' ? 'PostgreSQL' : 'BigQuery') : 'No connection'}
             {connection && <span>{connection.name}</span>}
           </span>
+          <button type="button" disabled={!sql.trim() || estimating || !!approval || openingSql} onClick={formatEditor}>Format SQL</button>
           <button className="run-button" type="button" disabled={!connection || !runText.trim() || active || submitting || estimating || checkingProvider || managingConnection || saving || !!approval} onClick={() => void run(runText)}>
             {estimating ? 'Estimating…' : submitting ? 'Submitting…' : selectedSql ? 'Run selection' : 'Run SQL'}
             <kbd aria-hidden="true">⌘↵</kbd>
@@ -651,8 +723,13 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
           </section>
         )}
         {openingSql ? <p>Loading saved SQL…</p> : (
-          <SqlEditor value={sql} onChange={updateSql} dialect={connection?.dialect ?? openFile?.dialect ?? 'postgres'} schema={catalogOpen && catalogSchema?.key === catalogKey ? catalogSchema.schema ?? undefined : undefined} onStatus={updateEditorStatus} readOnly={estimating}
-            onRun={(selection) => void run(selection || sql)} describedBy="editor-help" />
+          <>
+            <div className="editor-frame" style={{ height: editorHeight }}>
+              <SqlEditor value={sql} onChange={updateSql} dialect={connection?.dialect ?? openFile?.dialect ?? 'postgres'} schema={catalogOpen && catalogSchema?.key === catalogKey ? catalogSchema.schema ?? undefined : undefined} onStatus={updateEditorStatus} readOnly={estimating}
+                onRun={(selection) => void run(selection || sql)} describedBy="editor-help" />
+            </div>
+            <EditorResizer height={editorHeight} onResize={setEditorHeight} />
+          </>
         )}
         <div className="editor-status">
           <span>{editorStatus ? `Ln ${editorStatus.line}, Col ${editorStatus.col} · ${editorStatus.lines} ${editorStatus.lines === 1 ? 'line' : 'lines'} · ${editorStatus.chars} chars` : 'SQL editor'}</span>
@@ -661,11 +738,14 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
         <p id="editor-help">Select text to run only the selection. Ctrl/⌘+Enter runs the selection or the full editor. Only read-only SQL is permitted.</p>
         {error && <p role="alert" className="workspace-error">{error}</p>}
         {pollError && <p role="alert" className="workspace-error">{pollError}</p>}
+        <AiChat base={base} sql={sql} onApply={updateSql} applyDisabled={estimating || !!approval || openingSql} />
         <section className="workspace-results" aria-label="Query results">
           <div className="workspace-toolbar">
             <h2>Query results</h2>
             {job?.status === 'succeeded' && <a href={`${base}/queries/${encodeURIComponent(job.id)}/export`}>Download CSV</a>}
+            {result && <button type="button" onClick={() => void copyResultPage()}>Copy current page</button>}
           </div>
+          {copyStatus?.key === resultKey && <p role="status">{copyStatus.text}</p>}
           {!job && <p>Run a query to see its results.</p>}
           {job && <p role="status">Status: {job.status}{job.error_code ? ` (${job.error_code})` : ''}</p>}
           {job && typeof job.elapsed_ms === 'number' && (
@@ -681,27 +761,82 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
             </>
           )}
           {job?.error_code === 'estimate_changed' && <p>The BigQuery estimate changed. Run again to review and confirm the new estimate.</p>}
+          {job && (
+            <div className="results-tabs" role="group" aria-label="Results views">
+              <button type="button" aria-pressed={resultsTab === 'results'} onClick={() => setResultsTab('results')}>Results</button>
+              {result && <button type="button" aria-pressed={resultsTab === 'fields'} onClick={() => setResultsTab('fields')}>Fields</button>}
+              {job.status === 'succeeded' && <button type="button" aria-pressed={resultsTab === 'profile'} onClick={() => { setProfileAttempt((value) => value + 1); setResultsTab('profile') }}>Profile snapshot</button>}
+              {result && <button type="button" aria-pressed={resultsTab === 'chart'} onClick={() => setResultsTab('chart')}>Chart snapshot</button>}
+              <button type="button" aria-pressed={resultsTab === 'details'} onClick={() => setResultsTab('details')}>Run details</button>
+            </div>
+          )}
+          {resultsTab === 'fields' && result && (
+            <table className="results-fields">
+              <thead><tr><th scope="col">Position</th><th scope="col">Name</th><th scope="col">Type</th></tr></thead>
+              <tbody>{result.schema.map((column, index) => (
+                <tr key={index}><td>{index + 1}</td><td>{column.name}</td><td>{column.type}</td></tr>
+              ))}</tbody>
+            </table>
+          )}
+          {resultsTab === 'chart' && job && result && <ResultChart key={job.id} base={base} jobId={job.id} schema={result.schema} />}
+          {resultsTab === 'profile' && profileKey && (
+            <div>
+              <p>Profile of captured rows only; no source query is run. Distinct counts compare serialized non-null values.</p>
+              {!profile && <p>Loading snapshot profile…</p>}
+              {profile?.error && <><p role="alert">{profile.error}</p><button type="button" onClick={() => setProfileAttempt((value) => value + 1)}>Retry profile</button></>}
+              {profileData && <>
+                <p>{profileData.row_count} captured rows{profileData.truncated ? ' · partial result (limit reached)' : ''}</p>
+                <table className="results-fields">
+                  <thead><tr><th scope="col">Position</th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Nulls</th><th scope="col">Filled</th><th scope="col">Distinct values</th></tr></thead>
+                  <tbody>{profileData.fields.map((field) => (
+                    <tr key={field.index}><td>{field.index + 1}</td><td>{field.name}</td><td>{field.type}</td><td>{field.null_count}</td><td>{profileData.row_count ? `${((profileData.row_count - field.null_count) / profileData.row_count * 100).toFixed(1)}%` : '—'}</td><td>{field.distinct_values}</td></tr>
+                  ))}</tbody>
+                </table>
+              </>}
+            </div>
+          )}
+          {job && resultsTab === 'details' && (
+            <div className="results-details">
+              <dl>
+                <dt>Job ID</dt><dd><code>{job.id}</code></dd>
+                {result && <><dt>Captured rows</dt><dd>{result.row_count}{result.truncated ? ' (partial)' : ''}</dd></>}
+              </dl>
+              {ranSql && <><h3>SQL submitted</h3><pre>{ranSql}</pre></>}
+            </div>
+          )}
+          {resultsTab === 'results' && <>
           {ranSql && <details><summary>SQL submitted</summary><pre>{ranSql}</pre></details>}
           {resultLoading && <p>Loading results…</p>}
           {resultFailed && <button type="button" onClick={() => { setError(''); setResultAttempt((value) => value + 1) }}>Retry loading results</button>}
           {result && (
             <>
               <p>{result.row_count} captured rows{result.truncated ? ' · partial result (limit reached)' : ''}</p>
+              {sort && <p>Sorted across the captured snapshot; nulls last. CSV export retains the original order.</p>}
               {result.rows.length === 0 ? <p>The query returned no rows.</p> : (
                 <div className="result-table">
                   <table>
-                    <thead><tr>{result.schema.map((column, index) => <th key={index} scope="col" title={column.type}>{column.name}<small>{column.type}</small></th>)}</tr></thead>
+                    <thead><tr>{result.schema.map((column, index) => (
+                      <th key={index} scope="col" title={column.type} aria-sort={sort?.index === index ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}>
+                        <button type="button" aria-label={`Sort ${column.name}, column ${index + 1}`} onClick={() => {
+                          setOffset(0)
+                          setCopyStatus(null)
+                          setSort((current) => current?.index !== index ? { index, direction: 'asc' } : current.direction === 'asc' ? { index, direction: 'desc' } : null)
+                        }}>{column.name}{sort?.index === index ? (sort.direction === 'asc' ? ' ↑' : ' ↓') : ''}</button>
+                        <small>{column.type}</small>
+                      </th>
+                    ))}</tr></thead>
                     <tbody>{result.rows.map((row, rowIndex) => <tr key={offset + rowIndex}>{row.map((value, index) => <td key={index}>{cell(value)}</td>)}</tr>)}</tbody>
                   </table>
                 </div>
               )}
               <div className="workspace-toolbar">
-                <button type="button" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>
+                <button type="button" disabled={offset === 0} onClick={() => { setCopyStatus(null); setOffset(Math.max(0, offset - pageSize)) }}>Previous</button>
                 <span>Rows {result.row_count === 0 ? 0 : offset + 1}–{offset + result.rows.length}</span>
-                <button type="button" disabled={!result.has_more} onClick={() => setOffset(offset + pageSize)}>Next</button>
+                <button type="button" disabled={!result.has_more} onClick={() => { setCopyStatus(null); setOffset(offset + pageSize) }}>Next</button>
               </div>
             </>
           )}
+          </>}
         </section>
       </div>
     </section>

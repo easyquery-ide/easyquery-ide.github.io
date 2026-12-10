@@ -10,6 +10,7 @@ GRANT SELECT, INSERT, DELETE ON
     easyquery.oidc_login_transactions, easyquery.browser_sessions TO easyquery_api;
 GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.saved_queries TO easyquery_api;
 GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.saved_query_versions TO easyquery_api;
+GRANT SELECT, INSERT, UPDATE ON easyquery.ai_settings TO easyquery_api;
 GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.connection_profiles TO easyquery_api;
 GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.connection_grants TO easyquery_api;
 GRANT SELECT, INSERT, UPDATE, DELETE ON easyquery.query_jobs TO easyquery_api;

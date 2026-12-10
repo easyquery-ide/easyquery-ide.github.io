@@ -107,6 +107,11 @@ def database() -> Iterator[tuple[psycopg.Connection[Any], psycopg.Connection[Any
                 ).format(sql.Identifier(role))
             )
             owner.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE ON easyquery.ai_settings TO {}").format(
+                    sql.Identifier(role)
+                )
+            )
+            owner.execute(
                 sql.SQL(
                     "GRANT SELECT, INSERT, UPDATE, DELETE ON "
                     "easyquery.connection_profiles, easyquery.connection_grants, "
@@ -1177,15 +1182,65 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
                 params={"offset": 1, "limit": 1},
             )
             exported = await client.get(f"{path}/export")
+            profile = await client.get(f"{path}/profile")
+            sorted_page = await client.get(
+                f"{path}/rows", params={"sort_index": 0, "sort_direction": "desc", "limit": 1}
+            )
+            chart = await client.post(
+                f"{path}/chart", json={"group_index": 1, "aggregation": "count"}
+            )
             assert page.status_code == 200
             assert page.json()["rows"] == [['second,\n"quoted"', None, ""]]
             assert page.json()["has_more"] is False
+            assert sorted_page.status_code == 200
+            assert sorted_page.json()["rows"] == [['second,\n"quoted"', None, ""]]
+            assert (await client.get(f"{path}/rows", params={"sort_index": 3})).status_code == 422
             assert exported.status_code == 200
             assert exported.headers["content-type"].startswith("text/csv")
             assert exported.headers["content-disposition"].endswith(f'{job_id}.csv"')
             assert exported.headers["cache-control"] == "no-store"
             assert exported.headers["x-easyquery-result-truncated"] == "true"
             assert exported.headers["x-easyquery-result-expires-at"]
+            assert profile.status_code == 200
+            assert chart.status_code == 200
+            assert chart.headers["cache-control"] == "no-store"
+            assert chart.json()["truncated"] is True
+            assert chart.json()["points"] == [
+                {"category": {"a": [1, None]}, "value": "1", "rows": 1},
+                {"category": None, "value": "1", "rows": 1},
+            ]
+            assert (
+                await client.post(
+                    f"{path}/chart",
+                    json={"group_index": 5, "aggregation": "count"},
+                )
+            ).status_code == 422
+            assert profile.headers["cache-control"] == "no-store"
+            assert profile.json()["row_count"] == 2
+            assert profile.json()["truncated"] is True
+            assert profile.json()["fields"] == [
+                {
+                    "index": 0,
+                    "name": "value",
+                    "type": "STRING",
+                    "null_count": 0,
+                    "distinct_values": 2,
+                },
+                {
+                    "index": 1,
+                    "name": "value",
+                    "type": "JSON",
+                    "null_count": 1,
+                    "distinct_values": 1,
+                },
+                {
+                    "index": 2,
+                    "name": "=header",
+                    "type": "NUMERIC",
+                    "null_count": 0,
+                    "distinct_values": 2,
+                },
+            ]
             assert list(csv.reader(io.StringIO(exported.text, newline=""))) == [
                 ["value", "value", "=header"],
                 ["=SUM(1,2)", '{"a":[1,null]}', "12345678901234567890.123"],
@@ -1200,11 +1255,14 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
                 (empty_id, empty_id.hex, empty_bytes, snapshot_id),
             )
             empty = await client.get(f"{path}/export")
+            empty_profile = await client.get(f"{path}/profile")
             assert empty.status_code == 200
             assert empty.headers["x-easyquery-result-truncated"] == "false"
             assert list(csv.reader(io.StringIO(empty.text, newline=""))) == [
                 ["value", "value", "=header"]
             ]
+            assert empty_profile.json()["row_count"] == 0
+            assert all(field["distinct_values"] == 0 for field in empty_profile.json()["fields"])
             owner.execute(
                 "UPDATE easyquery.result_snapshots "
                 "SET id = %s, object_key = %s, row_count = %s, byte_count = %s WHERE id = %s",
@@ -1216,6 +1274,10 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
             current_identity[0] = other_identity
             assert (await client.get(f"{path}/rows")).status_code == 404
             assert (await client.get(f"{path}/export")).status_code == 404
+            assert (await client.get(f"{path}/profile")).status_code == 404
+            assert (
+                await client.post(f"{path}/chart", json={"group_index": 0, "aggregation": "count"})
+            ).status_code == 404
             current_identity[0] = identity
             owner.execute(
                 "DELETE FROM easyquery.connection_grants "
@@ -1224,6 +1286,10 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
             )
             assert (await client.get(f"{path}/rows")).status_code == 404
             assert (await client.get(f"{path}/export")).status_code == 404
+            assert (await client.get(f"{path}/profile")).status_code == 404
+            assert (
+                await client.post(f"{path}/chart", json={"group_index": 0, "aggregation": "count"})
+            ).status_code == 404
             owner.execute(
                 "INSERT INTO easyquery.connection_grants "
                 "(tenant_id, connection_id, user_id, granted_by) VALUES (%s, %s, %s, %s)",
@@ -1234,6 +1300,10 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
                 (tenant_id, user_id),
             )
             assert (await client.get(f"{path}/export")).status_code == 403
+            assert (await client.get(f"{path}/profile")).status_code == 403
+            assert (
+                await client.post(f"{path}/chart", json={"group_index": 0, "aggregation": "count"})
+            ).status_code == 403
             owner.execute(
                 "UPDATE easyquery.memberships SET active = true WHERE tenant_id = %s AND user_id = %s",
                 (tenant_id, user_id),
@@ -1244,6 +1314,10 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
                 (snapshot_id,),
             )
             assert (await client.get(f"{path}/export")).status_code == 404
+            assert (await client.get(f"{path}/profile")).status_code == 404
+            assert (
+                await client.post(f"{path}/chart", json={"group_index": 0, "aggregation": "count"})
+            ).status_code == 404
             owner.execute(
                 "UPDATE easyquery.result_snapshots SET expires_at = now() + interval '1 hour' "
                 "WHERE id = %s",
@@ -1254,6 +1328,10 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
             monkeypatch.setattr(api, "_result_store", lambda: unavailable_store)
             assert (await client.get(f"{path}/rows")).status_code == 503
             assert (await client.get(f"{path}/export")).status_code == 503
+            assert (await client.get(f"{path}/profile")).status_code == 503
+            assert (
+                await client.post(f"{path}/chart", json={"group_index": 0, "aggregation": "count"})
+            ).status_code == 503
 
     try:
         asyncio.run(request())
@@ -1261,6 +1339,142 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
         app.dependency_overrides.clear()
         pool.close()
         configured_secret_keys.cache_clear()
+
+
+def test_ai_chat_requires_opt_in_and_active_membership(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, app_conn, app_dsn = database
+    tenant_id = uuid4()
+    identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="ai-user",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    user_id = internal_user_id(identity)
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'ai-test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'admin')",
+        (tenant_id, user_id),
+    )
+    member = VerifiedToken(
+        issuer="https://id.example",
+        subject="ai-member",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+        (tenant_id, internal_user_id(member)),
+    )
+    calls: list[tuple[object, ...]] = []
+    revoke = [False]
+
+    def fake_complete(*args: object) -> tuple[str, bool]:
+        calls.append(args)
+        if revoke[0]:
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = false WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+        return "Suggested SQL", False
+
+    monkeypatch.setattr(api.ai, "complete", fake_complete)
+    monkeypatch.delenv("EASYQUERY_AI_ENABLED", raising=False)
+    monkeypatch.setenv("EASYQUERY_AI_ALLOWED_PROVIDERS", "openai")
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    current_identity = [identity]
+    app.dependency_overrides[require_identity] = lambda: current_identity[0]
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            base = f"/api/organizations/{tenant_id}/ai"
+            body = {
+                "provider": "openai",
+                "model": "test-model",
+                "api_key": "fake-secret-for-test",
+                "consent": True,
+                "messages": [{"role": "user", "content": "explain this"}],
+                "editor_sql": "SELECT 1",
+            }
+            config = (await client.get(f"{base}/config")).json()
+            assert config == {
+                "providers": [],
+                "available_providers": [],
+                "enabled": False,
+                "can_manage": True,
+            }
+            assert (await client.post(f"{base}/chat", json=body)).status_code == 403
+            assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 409
+            assert not calls
+            monkeypatch.setenv("EASYQUERY_AI_ENABLED", "true")
+            assert (await client.post(f"{base}/chat", json=body)).status_code == 403
+            current_identity[0] = member
+            assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 403
+            current_identity[0] = identity
+            assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 200
+            current_identity[0] = member
+            assert (await client.get(f"{base}/config")).json() == {
+                "providers": ["openai"],
+                "available_providers": ["openai"],
+                "enabled": True,
+                "can_manage": False,
+            }
+            current_identity[0] = identity
+            invalid = await client.post(f"{base}/chat", json={**body, "consent": False})
+            assert invalid.status_code == 422
+            assert "fake-secret-for-test" not in invalid.text
+            assert (
+                await client.post(f"{base}/chat", json={**body, "provider": "gemini"})
+            ).status_code == 403
+            assert not calls
+            assert api._AI_SLOTS.acquire(blocking=False)
+            assert api._AI_SLOTS.acquire(blocking=False)
+            try:
+                busy = await client.post(f"{base}/chat", json=body)
+                assert busy.status_code == 429
+                assert busy.headers["retry-after"] == "5"
+                assert not calls
+            finally:
+                api._AI_SLOTS.release()
+                api._AI_SLOTS.release()
+            answered = await client.post(f"{base}/chat", json=body)
+            assert answered.status_code == 200
+            assert answered.headers["cache-control"] == "no-store"
+            assert answered.json()["text"] == "Suggested SQL"
+            assert "fake-secret-for-test" not in answered.text
+            assert len(calls) == 1
+            assert (await client.put(f"{base}/config", json={"enabled": False})).status_code == 200
+            assert (await client.post(f"{base}/chat", json=body)).status_code == 403
+            assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 200
+            revoke[0] = True
+            assert (await client.post(f"{base}/chat", json=body)).status_code == 403
+            assert (await client.get(f"{base}/config")).status_code == 403
+            assert (await client.post(f"{base}/chat", json=body)).status_code == 403
+            assert len(calls) == 2
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
+    with tenant_transaction(app_conn, TenantContext(tenant_id, internal_user_id(member))) as scoped:
+        assert scoped.execute("UPDATE easyquery.ai_settings SET enabled = false").rowcount == 0
 
 
 def test_membership_directory_and_pooled_context_reset(

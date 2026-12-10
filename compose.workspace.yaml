@@ -13,6 +13,8 @@ services:
       EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Set the active workspace key}
       EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: ${EASYQUERY_ALLOWED_DATABASE_ENDPOINTS:-}
       EASYQUERY_ALLOWED_DATABASE_CIDRS: ${EASYQUERY_ALLOWED_DATABASE_CIDRS:-}
+      EASYQUERY_AI_ENABLED: ${EASYQUERY_AI_ENABLED:-false}
+      EASYQUERY_AI_ALLOWED_PROVIDERS: ${EASYQUERY_AI_ALLOWED_PROVIDERS:-}
       PGSSLROOTCERT: ${EASYQUERY_SOURCE_CA_PATH:-/etc/ssl/certs/ca-certificates.crt}
     volumes:
       - result-data:/var/lib/easyquery/results
@@ -20,6 +22,9 @@ services:
       - "easyquery.ai:172.30.251.254"
       - "oauth2.googleapis.com:172.30.251.254"
       - "bigquery.googleapis.com:172.30.251.254"
+      - "api.openai.com:172.30.251.254"
+      - "api.anthropic.com:172.30.251.254"
+      - "generativelanguage.googleapis.com:172.30.251.254"
       - "${EASYQUERY_POSTGRES_EGRESS_HOST:-disabled.invalid}:172.30.251.254"
     networks: !override
       metadata:
@@ -87,6 +92,7 @@ services:
     volumes:
       - ./frontend/provider-egress.nginx.conf:/etc/nginx/provider-egress.conf:ro
       - ${EASYQUERY_POSTGRES_EGRESS_CONFIG:-./frontend/postgres-egress.disabled.conf}:/etc/nginx/postgres-egress.conf:ro
+      - ${EASYQUERY_AI_EGRESS_CONFIG:-./frontend/ai-egress.disabled.conf}:/etc/nginx/ai-provider-map.conf:ro
     networks:
       workspace-private:
         ipv4_address: 172.30.251.254

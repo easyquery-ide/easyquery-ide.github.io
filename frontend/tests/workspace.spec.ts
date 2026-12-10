@@ -1,4 +1,18 @@
 import { expect, test, type Page } from '@playwright/test'
+import { profileSql } from '../src/lib/profileSql'
+
+test('quotes profile identifiers and rejects unsupported paths', () => {
+  expect(profileSql('postgres', null, ['pub"lic', 'ord"ers'], ['col"umn']))
+    .toContain('COUNT("col""umn") AS "filled: col""umn"')
+  expect(profileSql('postgres', null, ['pub"lic', 'ord"ers'], ['id']))
+    .toContain('FROM "pub""lic"."ord""ers"')
+  expect(profileSql('bigquery', 'project', ['dataset', 'table'], ['col`umn']))
+    .toContain('COUNT(`col\\`umn`) AS `filled: col\\`umn`')
+  expect(() => profileSql('bigquery', 'project', ['bad.dataset', 'table'], ['id']))
+    .toThrow('Unsupported BigQuery table identifier')
+  expect(() => profileSql('postgres', null, ['public', 'table'], ['bad\nname']))
+    .toThrow('Unsupported catalog identifier')
+})
 
 async function setup(page: Page) {
   await page.route('**/auth/session', (route) => route.fulfill({ json: { name: 'Test user', email: null } }))
@@ -29,6 +43,102 @@ test('keeps the workbench usable on desktop and narrow screens', async ({ page }
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 })
 
+test('resizes the SQL editor with keyboard and pointer and resets it', async ({ page }) => {
+  await setup(page)
+  await page.goto('/')
+  const frame = page.locator('.editor-frame')
+  const handle = page.getByRole('separator', { name: 'Resize the SQL editor' })
+  await handle.focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(frame).toHaveCSS('height', '244px')
+  const box = await handle.boundingBox()
+  expect(box).not.toBeNull()
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2 + 40)
+  await page.mouse.up()
+  await expect(frame).toHaveCSS('height', '284px')
+  await handle.dblclick()
+  await expect(frame).toHaveCSS('height', '220px')
+})
+
+test('formats SQL without changing drafts the formatter cannot parse', async ({ page }) => {
+  await setup(page)
+  await page.goto('/')
+  const editor = page.getByRole('textbox', { name: 'SQL editor' })
+  await editor.fill('select a,b from public.orders where a=1')
+  await page.getByRole('button', { name: 'Format SQL' }).click()
+  await expect(editor).toContainText('SELECT')
+  await expect(editor).toContainText('public.orders')
+  await expect(editor).toContainText('a = 1')
+  await editor.fill("select '")
+  await page.getByRole('button', { name: 'Format SQL' }).click()
+  await expect(page.getByRole('alert')).toContainText('Unable to format SQL')
+  await expect(editor).toHaveText("select '")
+})
+
+test('requires explicit AI consent and applies SQL only after confirmation', async ({ page }) => {
+  await setup(page)
+  await page.route('**/api/organizations/org-1/ai/config', (route) => route.fulfill({
+    json: { providers: ['openai', 'gemini'], available_providers: ['openai', 'gemini'], enabled: true, can_manage: false },
+  }))
+  const calls: { editor_sql?: string; messages: { role: string; content: string }[] }[] = []
+  await page.route('**/api/organizations/org-1/ai/chat', (route) => {
+    calls.push(route.request().postDataJSON() as typeof calls[number])
+    return calls.length === 1
+      ? route.fulfill({ json: { text: 'Try:\n```sql\nSELECT 2\n```', truncated: false } })
+      : route.fulfill({ status: 502, json: { detail: 'AI provider request failed' } })
+  })
+  let queries = 0
+  await page.route('**/api/organizations/org-1/queries', (route) => { queries++; return route.abort() })
+  await page.goto('/')
+  const editor = page.getByRole('textbox', { name: 'SQL editor' })
+  await editor.fill('SELECT 1')
+  await page.getByText('AI chat', { exact: true }).click()
+  await page.getByRole('textbox', { name: 'Model' }).fill('test-model')
+  await page.getByLabel('Provider API key').fill('fake-test-key')
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Suggest SQL')
+  await expect(page.getByRole('button', { name: 'Send to AI' })).toBeDisabled()
+  await page.getByLabel('I consent to sending this context to the selected provider.').check()
+  await page.getByRole('button', { name: 'Send to AI' }).click()
+  await expect(page.getByRole('log', { name: 'AI conversation' })).toContainText('SELECT 2')
+  expect(calls[0].editor_sql).toBeUndefined()
+  expect(queries).toBe(0)
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.getByRole('button', { name: 'Use proposed SQL' }).click()
+  await expect(editor).toHaveText('SELECT 2')
+  await page.getByLabel('Include current editor SQL').check()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Explain it')
+  await page.getByRole('button', { name: 'Send to AI' }).click()
+  await expect(page.getByRole('alert')).toHaveText('AI provider request failed')
+  expect(calls[1].editor_sql).toBe('SELECT 2')
+  expect(calls[1].messages.map((item) => item.role)).toEqual(['user', 'assistant', 'user'])
+  expect(queries).toBe(0)
+  await page.getByText('AI chat', { exact: true }).click()
+  await page.getByText('AI chat', { exact: true }).click()
+  await expect(page.getByLabel('Provider API key')).toHaveValue('')
+})
+
+test('lets only an administrator enable and disable organization AI', async ({ page }) => {
+  await setup(page)
+  let enabled = false
+  await page.route('**/api/organizations/org-1/ai/config', (route) => {
+    if (route.request().method() === 'PUT') enabled = (route.request().postDataJSON() as { enabled: boolean }).enabled
+    return route.fulfill({ json: {
+      providers: enabled ? ['openai'] : [], available_providers: ['openai'], enabled, can_manage: true,
+    } })
+  })
+  await page.goto('/')
+  await page.getByText('AI chat', { exact: true }).click()
+  await expect(page.getByText('AI is disabled for this organization.')).toBeVisible()
+  page.once('dialog', (dialog) => void dialog.accept())
+  await page.getByRole('button', { name: 'Enable AI for organization' }).click()
+  await page.getByLabel('Provider API key').fill('fake-test-key')
+  await page.getByRole('button', { name: 'Disable AI for organization' }).click()
+  await expect(page.getByText('AI is disabled for this organization.')).toBeVisible()
+  expect(enabled).toBe(false)
+})
+
 test('browses catalog lazily with pagination and column details', async ({ page }) => {
   await setup(page)
   const requests: string[] = []
@@ -56,13 +166,103 @@ test('browses catalog lazily with pagination and column details', async ({ page 
   expect(requests).toEqual([])
   await page.getByText('Browse database catalog').click()
   await page.getByRole('button', { name: 'public (schema)' }).click()
+  await expect(page.getByRole('button', { name: 'orders (table)' })).toBeVisible()
+  const countBeforeFilter = requests.length
+  await page.getByRole('textbox', { name: 'Filter current catalog page' }).fill('sales')
+  await expect(page.getByText('No matches on this page.')).toBeVisible()
+  expect(requests).toHaveLength(countBeforeFilter)
   await page.getByRole('button', { name: 'Next catalog page' }).click()
   await expect(page.getByRole('button', { name: 'sales (table)' })).toBeVisible()
   await page.getByRole('button', { name: 'Previous catalog page' }).click()
+  await page.getByRole('textbox', { name: 'Filter current catalog page' }).clear()
   await page.getByRole('button', { name: 'orders (table)' }).click()
   await expect(page.getByText('id · bigint · not null')).toBeVisible()
+  await expect(page.getByText('Running it can scan the entire table and incur charges.', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: 'Prepare profile SQL for current page' }).click()
+  await expect(page.getByRole('textbox', { name: 'SQL editor' })).toContainText('COUNT("id") AS "filled: id"')
+  await expect(page.getByRole('textbox', { name: 'SQL editor' })).toContainText('FROM "public"."orders"')
   await page.getByRole('button', { name: 'Back' }).click()
   await expect(page.getByRole('button', { name: 'orders (table)' })).toBeVisible()
+})
+
+test('prepares BigQuery profile SQL without running or estimating it', async ({ page }) => {
+  await setup(page)
+  await page.route('**/api/organizations/org-1/connections', (route) => route.fulfill({
+    json: [{ id: 'bq', name: 'BigQuery', dialect: 'bigquery', can_manage: true, options: { project_id: 'sample-project' } }],
+  }))
+  let executions = 0
+  await page.route('**/api/organizations/org-1/queries', (route) => { executions++; return route.abort() })
+  await page.route('**/connections/bq/estimate', (route) => { executions++; return route.abort() })
+  await page.route('**/connections/bq/catalog?**', (route) => {
+    const path = new URL(route.request().url()).searchParams.getAll('path')
+    const node = path.length === 0
+      ? { kind: 'dataset', name: 'demo', path: ['demo'] }
+      : path.length === 1
+        ? { kind: 'table', name: 'sales', path: ['demo', 'sales'] }
+        : { kind: 'column', name: 'revenue', path: ['demo', 'sales', 'revenue'] }
+    return route.fulfill({ json: { nodes: [{ ...node, type: path.length === 2 ? 'NUMERIC' : null, nullable: true }], next_page_token: null } })
+  })
+  await page.goto('/')
+  await page.getByText('Browse database catalog').click()
+  await page.getByRole('button', { name: 'demo (dataset)' }).click()
+  await page.getByRole('button', { name: 'sales (table)' }).click()
+  await page.getByRole('button', { name: 'Prepare profile SQL for current page' }).click()
+  const editor = page.getByRole('textbox', { name: 'SQL editor' })
+  await expect(editor).toContainText('COUNT(`revenue`) AS `filled: revenue`')
+  await expect(editor).toContainText('FROM `sample-project.demo.sales`')
+  expect(executions).toBe(0)
+})
+
+test('indexes catalog pages and columns without rerunning SQL', async ({ page }) => {
+  await setup(page)
+  let indexRequests = 0
+  await page.route('**/connections/connection-1/catalog?**', (route) => {
+    const url = new URL(route.request().url())
+    const path = url.searchParams.getAll('path')
+    const token = url.searchParams.get('page_token')
+    if (url.searchParams.get('page_size') === '100') indexRequests++
+    const node = (kind: string, name: string, parts: string[], type: string | null = null) =>
+      ({ kind, name, path: parts, type, nullable: true })
+    const nodes = path.length === 0
+      ? [node('schema', 'public', ['public'])]
+      : path.length === 1
+        ? token ? [node('table', 'sales', ['public', 'sales'])] : [node('table', 'orders', ['public', 'orders'])]
+        : [node('column', path[1] === 'sales' ? 'invoice_id' : 'order_id', [...path, path[1] === 'sales' ? 'invoice_id' : 'order_id'], 'bigint')]
+    return route.fulfill({ json: { nodes, next_page_token: path.length === 1 && !token ? 'next' : null } })
+  })
+  await page.goto('/')
+  await page.getByText('Browse database catalog').click()
+  await page.getByRole('button', { name: 'Build search index' }).click()
+  await expect(page.getByText('Index complete', { exact: false })).toBeVisible({ timeout: 15_000 })
+  expect(indexRequests).toBe(5)
+  await page.getByRole('textbox', { name: 'Search indexed catalog' }).fill('sales invoice')
+  await expect(page.getByRole('button', { name: 'public.sales.invoice_id (column) · bigint' })).toBeVisible()
+  await page.getByRole('button', { name: 'public.sales.invoice_id (column) · bigint' }).click()
+  await expect(page.getByText('invoice_id · bigint')).toBeVisible()
+})
+
+test('clears indexed metadata when connection access is revoked', async ({ page }) => {
+  await setup(page)
+  let indexRequests = 0
+  await page.route('**/connections/connection-1/catalog?**', (route) => {
+    const url = new URL(route.request().url())
+    if (url.searchParams.get('page_size') === '100') {
+      indexRequests++
+      if (indexRequests > 1) return route.fulfill({ status: 404, json: { detail: 'Connection not found' } })
+    }
+    return route.fulfill({ json: {
+      nodes: [{ kind: 'schema', name: 'private_schema', path: ['private_schema'], type: null, nullable: null }],
+      next_page_token: null,
+    } })
+  })
+  await page.goto('/')
+  await page.getByText('Browse database catalog').click()
+  await page.getByRole('button', { name: 'Build search index' }).click()
+  await page.getByRole('textbox', { name: 'Search indexed catalog' }).fill('private')
+  const search = page.getByRole('region', { name: 'Catalog-wide search' })
+  await expect(search.getByRole('button', { name: 'private_schema (schema)' })).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveText('Connection not found', { timeout: 10_000 })
+  await expect(search.getByRole('button', { name: 'private_schema (schema)' })).toHaveCount(0)
 })
 
 test('completes objects from the visible catalog page and clears them on navigation', async ({ page }) => {
@@ -197,6 +397,7 @@ test('does not offer management for a shared connection', async ({ page }) => {
 
 test('runs selected SQL and pages captured results without rerunning the query', async ({ page }) => {
   await setup(page)
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   const submissions: { sql: string }[] = []
   await page.route('**/api/organizations/org-1/queries', async (route) => {
     submissions.push(route.request().postDataJSON() as { sql: string })
@@ -218,6 +419,32 @@ test('runs selected SQL and pages captured results without rerunning the query',
     headers: { 'Content-Disposition': 'attachment; filename="result.csv"' },
     body: 'value,value\n12345678901234567890,\n',
   }))
+  let profileRequests = 0
+  await page.route('**/api/organizations/org-1/queries/job-1/profile', (route) => {
+    profileRequests++
+    return profileRequests === 1
+      ? route.fulfill({ status: 503, json: { detail: 'Profile unavailable' } })
+      : route.fulfill({ json: {
+        row_count: 101, truncated: true,
+        fields: [
+          { index: 0, name: 'value', type: 'numeric', null_count: 0, distinct_values: 101 },
+          { index: 1, name: 'value', type: 'text', null_count: 1, distinct_values: 5 },
+        ],
+      } })
+  })
+  const charts: object[] = []
+  await page.route('**/api/organizations/org-1/queries/job-1/chart', (route) => {
+    charts.push(route.request().postDataJSON() as object)
+    return route.fulfill({ json: {
+      row_count: 101, truncated: true,
+      points: [
+        { category: 'a', value: '12345678901234567890.003', rows: 98 },
+        { category: 'b', value: null, rows: 1 },
+        { category: 'c', value: '-10', rows: 1 },
+        { category: 'd', value: '2', rows: 1 },
+      ],
+    } })
+  })
 
   await page.goto('/')
   const editor = page.getByRole('textbox', { name: 'SQL editor' })
@@ -230,11 +457,47 @@ test('runs selected SQL and pages captured results without rerunning the query',
   expect(submissions.map((item) => item.sql)).toEqual(['SELECT 1;'])
   await expect(page.getByRole('columnheader', { name: 'value' })).toHaveCount(2)
   await expect(page.getByText('partial result (limit reached)', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: 'Copy current page' }).click()
+  await expect(page.getByText('Current page copied.')).toBeVisible()
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('value\tvalue\n12345678901234567890\t')
+  await page.getByRole('button', { name: 'Fields', exact: true }).click()
+  await expect(page.getByRole('cell', { name: 'value', exact: true })).toHaveCount(2)
+  await expect(page.getByRole('cell', { name: 'numeric', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Profile snapshot' }).click()
+  await expect(page.getByRole('alert')).toHaveText('Profile unavailable')
+  await page.getByRole('button', { name: 'Retry profile' }).click()
+  await expect(page.getByText('101 captured rows · partial result (limit reached)')).toBeVisible()
+  await expect(page.getByRole('cell', { name: '101', exact: true })).toBeVisible()
+  await expect(page.getByRole('cell', { name: '99.0%' })).toBeVisible()
+  expect(profileRequests).toBe(2)
+  await page.getByRole('button', { name: 'Chart snapshot' }).click()
+  await page.getByRole('combobox', { name: 'Aggregation' }).selectOption('sum')
+  await page.getByRole('combobox', { name: 'Value column' }).selectOption('1')
+  await page.getByRole('button', { name: 'Draw chart' }).click()
+  await expect(page.getByRole('img', { name: 'Snapshot chart' })).toBeVisible()
+  await expect(page.getByRole('cell', { name: '12345678901234567890.003' })).toBeVisible()
+  await page.getByRole('combobox', { name: 'Chart type' }).selectOption('line')
+  await expect(page.getByRole('img', { name: 'Snapshot chart' }).locator('polyline')).toHaveCount(2)
+  await page.getByRole('combobox', { name: 'Chart type' }).selectOption('area')
+  await expect(page.getByRole('img', { name: 'Snapshot chart' }).locator('circle')).toHaveCount(3)
+  await expect(page.getByRole('img', { name: 'Snapshot chart' }).locator('polygon')).toHaveCount(1)
+  expect(charts).toEqual([{ group_index: 0, aggregation: 'sum', value_index: 1 }])
+  await page.getByRole('button', { name: 'Run details' }).click()
+  await expect(page.getByText('job-1')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Query results' }).getByText('SELECT 1;', { exact: true })).toBeVisible()
+  await expect(page.getByRole('table')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Results', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Download CSV' })).toHaveAttribute(
     'href', '/api/organizations/org-1/queries/job-1/export',
   )
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', { value: () => Promise.reject(new Error('Clipboard denied')) })
+  })
+  await page.getByRole('button', { name: 'Copy current page' }).click()
+  await expect(page.getByText('Unable to copy the current page: Clipboard denied')).toBeVisible()
   await page.getByRole('button', { name: 'Next' }).click()
   await expect(page.getByText('second page')).toBeVisible()
+  await expect(page.getByText('Unable to copy the current page: Clipboard denied')).toHaveCount(0)
   const downloadPromise = page.waitForEvent('download')
   await page.getByRole('link', { name: 'Download CSV' }).click()
   expect((await downloadPromise).suggestedFilename()).toBe('result.csv')
@@ -249,11 +512,12 @@ test('pages a large captured result without executing SQL again', async ({ page 
     return route.fulfill({ status: 202, json: { id: 'large-job', status: 'succeeded', error_code: null, elapsed_ms: 100 } })
   })
   await page.route('**/api/organizations/org-1/queries/large-job/rows?**', (route) => {
-    const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
+    const params = new URL(route.request().url()).searchParams
+    const offset = Number(params.get('offset'))
     const length = Math.min(100, 250 - offset)
     return route.fulfill({ json: {
       schema: [{ name: 'row_number', type: 'int64' }],
-      rows: Array.from({ length }, (_, index) => [String(offset + index + 1)]),
+      rows: Array.from({ length }, (_, index) => [String(params.get('sort_direction') === 'desc' ? 250 - offset - index : offset + index + 1)]),
       offset, row_count: 250, truncated: false, has_more: offset + length < 250,
     } })
   })
@@ -270,6 +534,13 @@ test('pages a large captured result without executing SQL again', async ({ page 
   await expect(page.getByRole('button', { name: 'Next' })).toBeDisabled()
   await page.getByRole('button', { name: 'Previous' }).click()
   await expect(page.getByText('Rows 101–200')).toBeVisible()
+  await page.getByRole('button', { name: 'Sort row_number, column 1' }).click()
+  await expect(page.getByRole('columnheader', { name: 'Sort row_number, column 1' })).toHaveAttribute('aria-sort', 'ascending')
+  await page.getByRole('button', { name: 'Sort row_number, column 1' }).click()
+  await expect(page.getByRole('cell', { name: '250', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Next' }).click()
+  await expect(page.getByRole('cell', { name: '150', exact: true })).toBeVisible()
+  await expect(page.getByText('Sorted across the captured snapshot', { exact: false })).toBeVisible()
   expect(submissions).toBe(1)
 })
 

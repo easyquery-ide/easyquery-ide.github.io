@@ -128,12 +128,37 @@ cumulative monetary budget. Independently enforce or monitor cloud spending.
 The proxy and workspace must be tested with actual source TLS, identity,
 membership, unauthorized requests and network-denial checks before exposure.
 
+#### Optional AI chat
+
+AI is off by default. To permit it, set `EASYQUERY_AI_ENABLED=true` and
+`EASYQUERY_AI_ALLOWED_PROVIDERS` to a comma-separated subset of `openai`,
+`anthropic`, and `gemini` in the API environment, then recreate the API.
+For the workspace override, also set `EASYQUERY_AI_EGRESS_CONFIG` to a
+readable operator-owned Nginx stream-map file containing only the approved
+entries, for example:
+
+```nginx
+api.openai.com api.openai.com:443;
+api.anthropic.com api.anthropic.com:443;
+generativelanguage.googleapis.com generativelanguage.googleapis.com:443;
+```
+
+Omit entries for providers that are not approved, validate the proxy
+configuration, and recreate the egress proxy. The default map blocks all AI
+providers. An organization admin must separately enable AI, and each user must
+provide a key and consent before sending a request. Keys are not persisted;
+messages, recent chat history and optionally editor SQL are sent to the
+selected provider, but catalog metadata and results are not sent automatically.
+Review provider terms and arrange spending controls independently: the IDE
+does not yet enforce AI budgets. OpenAI-compatible endpoints and GitHub Copilot
+are not implemented. Test network denial and provider access before use.
+
 For rollback, disable the `easyquery-results-cleanup.timer`, restore the
 original preview Compose configuration and saved images, then recreate only the
 IDE API and preview; stop the IDE worker and egress proxy. On the current VM,
 the timer runs hourly and its service has been tested. Preserve the metadata
 and result volumes, new key ring and
-backups. Migrations `0007`–`0009` are not reversed by switching images; test
+backups. Migrations `0007`–`0010` are not reversed by switching images; test
 old-preview compatibility before rollback, and restore the metadata backup only
 with an explicit recovery plan that accounts for subsequent changes. Never
 stop or replace ODN services as part of this rollback.
@@ -352,12 +377,14 @@ Saved SQL is private to its owner and organization. Users can search, save,
 reopen, delete and inspect up to 20 retained versions; concurrent edits are
 rejected rather than overwritten. Search returns at most 500 matches, so narrow
 the search if needed. The experimental workspace also supports BigQuery execution
-and catalog browsing as described above; AI is not yet available. Never commit
+and catalog browsing as described above. Optional AI configuration is described
+above. Never commit
 or share the service-account JSON file. Profile owners can replace credentials
 and delete unused connections. Deletion is blocked while any user's query
 history references the connection, including history hidden from the owner.
 There is currently no job-history deletion workflow, so such a connection may
-remain undeletable. This workspace is not enabled in the restricted public preview.
+remain undeletable. These local changes are not necessarily deployed to the
+restricted public preview.
 The results panel shows elapsed time from job creation, including queue and
 result-publication time; it is not the database's execution duration. It stops
 at the IDE's terminal status, or when the outcome becomes unknown, and does not

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
@@ -23,6 +24,8 @@ import httpx
 import psycopg
 from cryptography.exceptions import InvalidTag
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from google.api_core.exceptions import GoogleAPIError
 from google.api_core.retry import Retry
@@ -31,6 +34,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from easyquery import ai
 from easyquery.bigquery_estimates import (
     CONFIRM_BYTES_THRESHOLD,
     ESTIMATE_LIFETIME_SECONDS,
@@ -67,6 +71,8 @@ from easyquery.secrets import (
     SecretKeyProviderError,
     configured_secret_keys,
 )
+from easyquery.snapshot_charts import chart_snapshot
+from easyquery.snapshot_sort import sort_snapshot
 from easyquery.tenancy import (
     TenantAccessDenied,
     TenantContext,
@@ -165,6 +171,48 @@ class BigQueryEstimateRequest(BaseModel):
     sql: str = Field(min_length=1, max_length=100_000)
 
 
+class SnapshotChartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_index: int = Field(ge=0)
+    aggregation: Literal["count", "sum"]
+    value_index: int | None = Field(default=None, ge=0)
+
+
+class AiChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AiSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
+class AiChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: ai.Provider
+    model: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9._-]+$")
+    api_key: SecretStr = Field(min_length=1, max_length=2000)
+    consent: Literal[True]
+    messages: list[AiChatMessage] = Field(min_length=1, max_length=10)
+    editor_sql: str | None = Field(default=None, max_length=20_000)
+
+    @model_validator(mode="after")
+    def validate_messages(self) -> "AiChatRequest":
+        if self.messages[-1].role != "user":
+            raise ValueError("the last message must be from the user")
+        if sum(len(item.content) for item in self.messages) > 20_000:
+            raise ValueError("conversation is too long")
+        if any(not item.content.strip() for item in self.messages):
+            raise ValueError("messages must not be blank")
+        return self
+
+
 class BigQueryEstimateView(BaseModel):
     bytes_processed: int | None
     maximum_bytes_billed: int
@@ -252,6 +300,14 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="EasyQuery Database IDE", lifespan=lifespan)
 _LOG = logging.getLogger("easyquery.api")
 _BROWSER_SESSION_SECONDS = 12 * 60 * 60
+_AI_SLOTS = threading.BoundedSemaphore(2)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError) -> Response:
+    if request.url.path.endswith("/ai/chat"):
+        return JSONResponse(status_code=422, content={"detail": "Invalid AI request"})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.middleware("http")
@@ -1256,6 +1312,151 @@ def _enforce_query_rate_limit(
         )
 
 
+def _enabled_ai_providers() -> list[ai.Provider]:
+    if os.environ.get("EASYQUERY_AI_ENABLED", "").lower() != "true":
+        return []
+    known: dict[str, ai.Provider] = {
+        "openai": "openai",
+        "anthropic": "anthropic",
+        "gemini": "gemini",
+    }
+    configured = {
+        item.strip().lower()
+        for item in os.environ.get("EASYQUERY_AI_ALLOWED_PROVIDERS", "").split(",")
+        if item.strip()
+    }
+    if not configured <= known.keys():
+        raise HTTPException(status_code=503, detail="AI provider configuration is invalid")
+    return [known[name] for name in sorted(configured)]
+
+
+def _ai_settings(
+    scoped: psycopg.Connection[tuple[Any, ...]], context: TenantContext
+) -> tuple[bool, bool]:
+    row = scoped.execute(
+        """
+        SELECT m.role = 'admin', COALESCE(s.enabled, false)
+        FROM easyquery.memberships m
+        LEFT JOIN easyquery.ai_settings s ON s.tenant_id = m.tenant_id
+        WHERE m.tenant_id = %s AND m.user_id = %s
+        """,
+        (context.tenant_id, context.user_id),
+    ).fetchone()
+    if row is None:
+        raise TenantAccessDenied("active tenant membership required")
+    return bool(row[0]), bool(row[1])
+
+
+@app.get("/api/organizations/{tenant_id}/ai/config")
+def get_ai_config(
+    tenant_id: Annotated[UUID, Path()],
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> dict[str, object]:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            can_manage, enabled = _ai_settings(scoped, context)
+            providers = _enabled_ai_providers()
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "providers": providers if enabled else [],
+        "available_providers": providers,
+        "enabled": enabled,
+        "can_manage": can_manage,
+    }
+
+
+@app.put("/api/organizations/{tenant_id}/ai/config")
+def update_ai_config(
+    tenant_id: Annotated[UUID, Path()],
+    data: AiSettingsUpdate,
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> dict[str, object]:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            can_manage, _ = _ai_settings(scoped, context)
+            if not can_manage:
+                raise HTTPException(status_code=403, detail="Organization admin required")
+            providers = _enabled_ai_providers()
+            if data.enabled and not providers:
+                raise HTTPException(
+                    status_code=409, detail="No AI providers are enabled by the operator"
+                )
+            scoped.execute(
+                """
+                INSERT INTO easyquery.ai_settings (tenant_id, enabled)
+                VALUES (%s, %s)
+                ON CONFLICT (tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()
+                """,
+                (tenant_id, data.enabled),
+            )
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "providers": providers if data.enabled else [],
+        "available_providers": providers,
+        "enabled": data.enabled,
+        "can_manage": True,
+    }
+
+
+@app.post("/api/organizations/{tenant_id}/ai/chat")
+def chat_with_ai(
+    tenant_id: Annotated[UUID, Path()],
+    data: AiChatRequest,
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> dict[str, object]:
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            _, enabled = _ai_settings(scoped, context)
+            if not enabled or data.provider not in _enabled_ai_providers():
+                raise HTTPException(status_code=403, detail="AI provider is not enabled")
+            _enforce_query_rate_limit(scoped, context)
+        if not _AI_SLOTS.acquire(blocking=False):
+            raise HTTPException(
+                status_code=429, detail="AI is busy; try again", headers={"Retry-After": "5"}
+            )
+        try:
+            try:
+                text, truncated = ai.complete(
+                    data.provider,
+                    data.model,
+                    data.api_key.get_secret_value(),
+                    [ai.Message(role=item.role, content=item.content) for item in data.messages],
+                    data.editor_sql,
+                )
+            except ai.AiProviderError:
+                _LOG.warning("AI provider request failed: %s", data.provider)
+                raise HTTPException(status_code=502, detail="AI provider request failed") from None
+        finally:
+            _AI_SLOTS.release()
+        with tenant_transaction(conn, context) as scoped:
+            _, enabled = _ai_settings(scoped, context)
+            if not enabled or data.provider not in _enabled_ai_providers():
+                raise HTTPException(status_code=403, detail="AI provider is no longer enabled")
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {"text": text, "truncated": truncated, "provider": data.provider, "model": data.model}
+
+
 @app.get("/api/organizations/{tenant_id}/connections/{connection_id}/catalog")
 def get_catalog(
     tenant_id: Annotated[UUID, Path()],
@@ -1948,10 +2149,17 @@ def get_query_rows(
     conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
     offset: Annotated[int, Query(ge=0, le=10_000_000)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    sort_index: Annotated[int | None, Query(ge=0)] = None,
+    sort_direction: Literal["asc", "desc"] = "asc",
 ) -> dict[str, object]:
     schema, rows, row_count, byte_count, truncated, _ = _read_result_snapshot(
         tenant_id, job_id, identity, conn
     )
+    if sort_index is not None:
+        try:
+            rows = sort_snapshot(schema, rows, sort_index, sort_direction)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
     return {
         "job_id": str(job_id),
         "schema": schema,
@@ -2003,6 +2211,69 @@ def export_query_results(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@app.get("/api/organizations/{tenant_id}/queries/{job_id}/profile")
+def profile_query_results(
+    tenant_id: Annotated[UUID, Path()],
+    job_id: Annotated[UUID, Path()],
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> dict[str, object]:
+    schema, rows, row_count, _, truncated, expires_at = _read_result_snapshot(
+        tenant_id, job_id, identity, conn
+    )
+    response.headers["Cache-Control"] = "no-store"
+    fields = []
+    for index, column in enumerate(schema):
+        non_null = [row[index] for row in rows if row[index] is not None]
+        distinct = {
+            json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            for value in non_null
+        }
+        fields.append(
+            {
+                "index": index,
+                "name": column["name"],
+                "type": column["type"],
+                "null_count": row_count - len(non_null),
+                "distinct_values": len(distinct),
+            }
+        )
+    return {
+        "job_id": str(job_id),
+        "row_count": row_count,
+        "truncated": truncated,
+        "expires_at": expires_at.isoformat(),
+        "fields": fields,
+    }
+
+
+@app.post("/api/organizations/{tenant_id}/queries/{job_id}/chart")
+def chart_query_results(
+    tenant_id: Annotated[UUID, Path()],
+    job_id: Annotated[UUID, Path()],
+    data: SnapshotChartRequest,
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> dict[str, object]:
+    schema, rows, row_count, _, truncated, expires_at = _read_result_snapshot(
+        tenant_id, job_id, identity, conn
+    )
+    try:
+        points = chart_snapshot(schema, rows, data.group_index, data.aggregation, data.value_index)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "job_id": str(job_id),
+        "row_count": row_count,
+        "truncated": truncated,
+        "expires_at": expires_at.isoformat(),
+        "points": points,
+    }
 
 
 @app.post(

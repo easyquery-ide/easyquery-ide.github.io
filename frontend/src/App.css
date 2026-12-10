@@ -139,9 +139,16 @@ main.app-workspace {
 .editor-connection span { color: var(--fg-muted); font-weight: 400; }
 .app-workspace .run-button { margin-left: auto; background: var(--accent); border-color: var(--accent); font-weight: 700; }
 .run-button kbd { margin-left: 0.5rem; font: 0.7rem var(--font-mono); }
-.sqled-editor { height: 220px; overflow: hidden; background: var(--code-bg); border: 1px solid var(--code-border); }
+.sqled-editor { height: 100%; overflow: hidden; background: var(--code-bg); border: 1px solid var(--code-border); }
 .sqled-editor:focus-within { border-color: #d9492f; }
 .sqled-editor .cm-editor { height: 100%; }
+.sqled-resizer {
+  display: flex; justify-content: center; align-items: center; height: 10px;
+  cursor: row-resize; touch-action: none; background: var(--code-toolbar-bg);
+  border: 1px solid var(--code-border); border-top: 0;
+}
+.sqled-resizer span { width: 32px; border-top: 2px solid var(--fg-muted); }
+.sqled-resizer:focus-visible { outline: 2px solid #d9492f; outline-offset: 2px; }
 .editor-status {
   display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;
   padding: 0.25rem 0.6rem; background: var(--code-toolbar-bg); color: var(--fg-muted);
@@ -162,11 +169,26 @@ main.app-workspace {
 .workspace-results > .workspace-toolbar:first-child { padding-bottom: 0.6rem; border-bottom: 1px solid var(--border); }
 .workspace-results p, .workspace-results details { font-size: 0.78rem; }
 .workspace-results pre { overflow: auto; white-space: pre-wrap; }
+.results-tabs { display: flex; gap: 0.25rem; margin-top: 0.6rem; }
+.app-workspace .results-tabs button[aria-pressed="true"] { border-bottom-color: var(--accent); font-weight: 700; }
+.results-details dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 0.8rem; }
+.results-details dd { margin: 0; overflow-wrap: anywhere; }
+.results-fields { border-collapse: collapse; margin-top: 0.6rem; width: 100%; text-align: left; }
+.results-fields th, .results-fields td { border-bottom: 1px solid var(--border); padding: 0.4rem 0.6rem; }
+.result-chart label { display: flex; align-items: center; gap: 0.3rem; }
+.result-chart-plot { max-height: 28rem; overflow: auto; }
+.result-chart-plot svg { display: block; min-width: 580px; width: 100%; font-size: 12px; }
+.ai-chat { margin-bottom: 0.8rem; border: 1px solid var(--border); padding: 0.6rem; }
+.ai-chat summary { font-weight: 700; }
+.ai-chat form > label { display: block; margin: 0.5rem 0; }
+.ai-chat textarea { display: block; width: 100%; min-height: 4rem; font: inherit; }
+.ai-chat pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace a { color: #a13420; }
 .result-table { overflow: auto; max-height: 56vh; }
 .result-table table { border-collapse: collapse; width: 100%; font-size: 0.78rem; font-variant-numeric: tabular-nums; }
 .result-table th, .result-table td { border-bottom: 1px solid var(--border); padding: 0.45rem 0.6rem; text-align: left; vertical-align: top; }
 .result-table th { background: var(--surface-alt); }
+.app-workspace .result-table th button { background: transparent; border: 0; padding: 0; font-weight: 700; }
 .result-table tbody tr:nth-child(even) { background: #fdfaf5; }
 .result-table th small { color: var(--fg-muted); display: block; font-weight: normal; }
 .result-table + .workspace-toolbar { justify-content: flex-end; padding-top: 0.65rem; }

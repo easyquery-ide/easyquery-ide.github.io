@@ -1,3 +1,12 @@
+export class ApiError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: 'no-store', ...init })
   if (!response.ok) {
@@ -8,7 +17,7 @@ export async function request<T>(url: string, init?: RequestInit): Promise<T> {
       if (typeof detail === 'string') message = detail
       else if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') message = detail.message
     }
-    throw new Error(message)
+    throw new ApiError(message, response.status)
   }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>
 }

@@ -40,4 +40,12 @@ obligations and the licenses/notices shipped by dependency distributions,
 including container images and platform assets. Keep this review current with
 dependency updates.
 
+On 2026-12-10, the SQL formatter extraction added `sql-formatter` 15.10.0
+(MIT) and eight locked transitive packages with MIT, BSD-3-Clause, Python-2.0
+and CC0-1.0 license expressions. The project owner approved these additions.
+Frontend builds generate `third-party-notices.txt` from installed production
+dependencies, including the license and notice files shipped by each package.
+Other distributed artifacts, including backend dependencies and container
+images, still require their applicable notices.
+
 This document is not legal advice.
