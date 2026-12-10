@@ -150,8 +150,32 @@ provide a key and consent before sending a request. Keys are not persisted;
 messages, recent chat history and optionally editor SQL are sent to the
 selected provider, but catalog metadata and results are not sent automatically.
 Review provider terms and arrange spending controls independently: the IDE
-does not yet enforce AI budgets. OpenAI-compatible endpoints and GitHub Copilot
-are not implemented. Test network denial and provider access before use.
+does not yet enforce AI budgets in this standalone mode. OpenAI-compatible
+endpoints and GitHub Copilot are not available in standalone mode. Test
+network denial and provider access before use.
+
+An ODN-integrated deployment can instead enable
+`EASYQUERY_SHARED_AI_ENABLED=true` on the IDE API after configuring the
+ODN sign-in origin and service credential. This mode requires the matching ODN
+AI proxy and API routes, and an ODN-backed browser session; it is off by
+default and is not available to standalone OIDC sessions. ODN remains the
+authoritative encrypted, per-tenant and per-user settings store. Saving or
+removing a model setting in either application changes it for both, and IDE
+chat is routed through ODN without retrieving the stored key. ODN supports
+Gemini, OpenAI, Anthropic, OpenAI-compatible providers and GitHub Copilot,
+subject to its operator configuration. The IDE organization admin must enable
+chat, and each user must consent. If no personal key is configured, ODN may
+use its budgeted platform model; failed or unreadable personal keys do not
+silently switch providers. Selected SQL and recent chat messages are sent to
+ODN and the chosen model; catalog metadata and result rows are not sent
+automatically. Review ODN provider egress controls, provider terms and budgets
+before enabling the feature. Validate both applications and independently
+retain their rollback configurations before a deployment.
+
+**Deployment gate:** Do not enable shared AI until ODN provider egress enforces
+destination restrictions at connection time, including for custom endpoints,
+and network tests confirm internal and metadata destinations are inaccessible.
+This gate has not yet been met.
 
 For rollback, disable the `easyquery-results-cleanup.timer`, restore the
 original preview Compose configuration and saved images, then recreate only the

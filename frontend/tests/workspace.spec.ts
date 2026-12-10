@@ -119,6 +119,47 @@ test('requires explicit AI consent and applies SQL only after confirmation', asy
   await expect(page.getByLabel('Provider API key')).toHaveValue('')
 })
 
+test('uses shared AI settings without sending provider keys with chat', async ({ page }) => {
+  await setup(page)
+  let settings = { provider: 'openai', model: 'from-odn', api_base: null, key_hint: '…1234' }
+  const calls: { consent: boolean; messages: { role: string; content: string }[] }[] = []
+  await page.route('**/api/organizations/org-1/ai/config', (route) => route.fulfill({
+    json: { providers: [], available_providers: [], enabled: true, can_manage: true, shared_available: true },
+  }))
+  await page.route('**/api/organizations/org-1/ai/shared/**', (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/github')) return route.fulfill({ json: { enabled: false } })
+    if (path.endsWith('/settings/save')) {
+      const body = route.request().postDataJSON() as { settings: { model: string } }
+      settings = { ...settings, model: body.settings.model }
+    }
+    return route.fulfill({ json: settings })
+  })
+  await page.route('**/api/organizations/org-1/ai/shared-chat', (route) => {
+    calls.push(route.request().postDataJSON() as typeof calls[number])
+    return route.fulfill({ json: { text: 'Shared response', model: settings.model, truncated: null } })
+  })
+  await page.goto('/')
+  await page.getByText('AI chat', { exact: true }).click()
+  await expect(page.getByText('Current: openai · from-odn · …1234')).toBeVisible()
+  await page.getByLabel('Shared AI model').fill('from-ide')
+  await page.getByRole('button', { name: 'Save shared AI settings' }).click()
+  await expect(page.getByText('Current: openai · from-ide · …1234')).toBeVisible()
+  await page.getByLabel('I consent to sending this context to the configured provider.').check()
+  await page.getByLabel('Message', { exact: true }).fill('Explain')
+  await page.getByRole('button', { name: 'Send to AI' }).click()
+  await expect(page.getByText('Shared response')).toBeVisible()
+  expect(calls).toEqual([{ consent: true, messages: [{ role: 'user', content: 'Explain' }] }])
+  for (let turn = 2; turn <= 4; turn++) {
+    await page.getByLabel('Message', { exact: true }).fill(`Follow-up ${turn}`)
+    await page.getByRole('button', { name: 'Send to AI' }).click()
+    await expect.poll(() => calls.length).toBe(turn)
+    await expect(page.getByLabel('Message', { exact: true })).toHaveValue('')
+  }
+  expect(calls[3].messages).toHaveLength(5)
+  expect(calls[3].messages[0].content).toBe('Follow-up 2')
+})
+
 test('lets only an administrator enable and disable organization AI', async ({ page }) => {
   await setup(page)
   let enabled = false

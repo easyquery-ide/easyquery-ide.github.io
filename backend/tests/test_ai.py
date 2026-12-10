@@ -3,8 +3,9 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from fastapi import HTTPException, Request
 
-from easyquery import ai
+from easyquery import ai, shared_ai
 
 
 @pytest.mark.parametrize(
@@ -84,3 +85,32 @@ def test_ai_rejects_model_path_injection() -> None:
         ai.complete(
             "gemini", "../private", "fake-test-key", [{"role": "user", "content": "hi"}], None
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(400, "provider settings"), (401, "sign in again"), (409, "budget"), (429, "Too many")],
+)
+def test_shared_ai_sanitizes_upstream_errors(
+    status: int, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = Request(
+        {"type": "http", "state": {"odn_ticket": "ticket", "odn_verifier": "verifier"}}
+    )
+    monkeypatch.setattr(shared_ai, "odn_config", lambda: ("https://odn.example", "service-secret"))
+    client = httpx.Client
+    monkeypatch.setattr(
+        shared_ai.httpx,
+        "Client",
+        lambda **kwargs: client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(status, json={"detail": "synthetic-provider-secret"})
+            ),
+            **kwargs,
+        ),
+    )
+    with pytest.raises(HTTPException) as error:
+        shared_ai.forward(request, "chat", {})
+    assert error.value.status_code == status
+    assert expected in error.value.detail
+    assert "synthetic-provider-secret" not in error.value.detail

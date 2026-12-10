@@ -34,7 +34,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
-from easyquery import ai
+from easyquery import ai, shared_ai
 from easyquery.bigquery_estimates import (
     CONFIRM_BYTES_THRESHOLD,
     ESTIMATE_LIFETIME_SECONDS,
@@ -192,6 +192,41 @@ class AiSettingsUpdate(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class SharedAiSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["gemini", "openai", "anthropic", "openai_compatible", "github_copilot"]
+    model: str | None = Field(default=None, max_length=200)
+    api_base: str | None = Field(default=None, max_length=500)
+    api_key: SecretStr | None = Field(default=None, max_length=1000)
+
+
+class SharedAiRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    settings: SharedAiSettings | None = None
+    device_code: SecretStr | None = Field(default=None, min_length=1, max_length=200)
+
+
+class SharedAiChat(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    messages: list[AiChatMessage] = Field(min_length=1, max_length=5)
+    editor_sql: str | None = Field(default=None, max_length=20_000)
+    consent: Literal[True]
+
+    @model_validator(mode="after")
+    def validate_messages(self) -> "SharedAiChat":
+        if (
+            self.messages[-1].role != "user"
+            or sum(len(item.content) for item in self.messages) > 20_000
+        ):
+            raise ValueError("Invalid conversation")
+        if any(not item.content.strip() for item in self.messages):
+            raise ValueError("Invalid conversation")
+        return self
+
+
 class AiChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -305,7 +340,10 @@ _AI_SLOTS = threading.BoundedSemaphore(2)
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError) -> Response:
-    if request.url.path.endswith("/ai/chat"):
+    if (
+        request.url.path.endswith(("/ai/chat", "/ai/shared-chat"))
+        or "/ai/shared/" in request.url.path
+    ):
         return JSONResponse(status_code=422, content={"detail": "Invalid AI request"})
     return await request_validation_exception_handler(request, exc)
 
@@ -1347,9 +1385,107 @@ def _ai_settings(
     return bool(row[0]), bool(row[1])
 
 
+@app.post("/api/organizations/{tenant_id}/ai/shared/{operation:path}")
+def shared_ai_settings(
+    tenant_id: Annotated[UUID, Path()],
+    operation: shared_ai.Operation,
+    data: SharedAiRequest,
+    request: Request,
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> object:
+    if not _shared_ai_available(request):
+        raise HTTPException(
+            status_code=403, detail="Shared AI settings are disabled by the operator"
+        )
+    if operation == "chat":
+        raise HTTPException(status_code=404, detail="Not found")
+    if operation in {"settings/save", "settings/test"}:
+        if data.settings is None or data.device_code is not None:
+            raise HTTPException(status_code=422, detail="AI settings are required")
+        if operation == "settings/save" and not data.settings.model:
+            raise HTTPException(status_code=422, detail="Model is required")
+        settings = data.settings.model_dump(exclude={"api_key"})
+        settings["api_key"] = (
+            data.settings.api_key.get_secret_value() if data.settings.api_key else None
+        )
+        payload: dict[str, object] = {"settings": settings}
+    elif operation == "github/poll":
+        if data.device_code is None or data.settings is not None:
+            raise HTTPException(status_code=422, detail="GitHub device code is required")
+        payload = {"device_code": data.device_code.get_secret_value()}
+    else:
+        if data.settings is not None or data.device_code is not None:
+            raise HTTPException(status_code=422, detail="Unexpected AI settings input")
+        payload = {}
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            _enforce_query_rate_limit(scoped, context)
+        result = shared_ai.forward(request, operation, payload)
+        with tenant_transaction(conn, context):
+            pass
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+def _shared_ai_available(request: Request) -> bool:
+    return (
+        os.environ.get("EASYQUERY_SHARED_AI_ENABLED", "").lower() == "true"
+        and isinstance(getattr(request.state, "odn_ticket", None), str)
+        and isinstance(getattr(request.state, "odn_verifier", None), str)
+    )
+
+
+@app.post("/api/organizations/{tenant_id}/ai/shared-chat")
+def shared_ai_chat(
+    tenant_id: Annotated[UUID, Path()],
+    data: SharedAiChat,
+    request: Request,
+    response: Response,
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> object:
+    if not _shared_ai_available(request):
+        raise HTTPException(status_code=403, detail="Shared AI is not available")
+    context = _tenant_context(tenant_id, identity)
+    try:
+        with tenant_transaction(conn, context) as scoped:
+            _, enabled = _ai_settings(scoped, context)
+            if not enabled:
+                raise HTTPException(
+                    status_code=403, detail="AI is not enabled for this organization"
+                )
+            _enforce_query_rate_limit(scoped, context)
+        if not _AI_SLOTS.acquire(blocking=False):
+            raise HTTPException(
+                status_code=429, detail="AI is busy; try again", headers={"Retry-After": "5"}
+            )
+        try:
+            result = shared_ai.forward(request, "chat", data.model_dump())
+        finally:
+            _AI_SLOTS.release()
+        with tenant_transaction(conn, context) as scoped:
+            _, enabled = _ai_settings(scoped, context)
+            if not enabled or not _shared_ai_available(request):
+                raise HTTPException(status_code=403, detail="AI is no longer enabled")
+    except TenantAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Active organization membership required"
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
 @app.get("/api/organizations/{tenant_id}/ai/config")
 def get_ai_config(
     tenant_id: Annotated[UUID, Path()],
+    request: Request,
     response: Response,
     identity: Annotated[VerifiedToken, Depends(require_identity)],
     conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
@@ -1369,6 +1505,7 @@ def get_ai_config(
         "available_providers": providers,
         "enabled": enabled,
         "can_manage": can_manage,
+        "shared_available": _shared_ai_available(request),
     }
 
 
@@ -1376,6 +1513,7 @@ def get_ai_config(
 def update_ai_config(
     tenant_id: Annotated[UUID, Path()],
     data: AiSettingsUpdate,
+    request: Request,
     response: Response,
     identity: Annotated[VerifiedToken, Depends(require_identity)],
     conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
@@ -1387,7 +1525,7 @@ def update_ai_config(
             if not can_manage:
                 raise HTTPException(status_code=403, detail="Organization admin required")
             providers = _enabled_ai_providers()
-            if data.enabled and not providers:
+            if data.enabled and not providers and not _shared_ai_available(request):
                 raise HTTPException(
                     status_code=409, detail="No AI providers are enabled by the operator"
                 )
@@ -1409,6 +1547,7 @@ def update_ai_config(
         "available_providers": providers,
         "enabled": data.enabled,
         "can_manage": True,
+        "shared_available": _shared_ai_available(request),
     }
 
 

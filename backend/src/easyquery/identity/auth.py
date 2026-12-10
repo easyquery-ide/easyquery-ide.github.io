@@ -139,6 +139,8 @@ def require_identity(
         identity, _, _ = validate_odn_ticket(odn_ticket, odn_verifier)
         if identity.issuer != issuer or identity.subject != subject:
             raise HTTPException(status_code=401, detail="ODN authorization is no longer valid")
+        request.state.odn_ticket = odn_ticket
+        request.state.odn_verifier = odn_verifier
         return identity
     return VerifiedToken(
         issuer=issuer,

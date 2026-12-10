@@ -22,6 +22,7 @@ import jwt
 import psycopg
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 from google.api_core.exceptions import ServiceUnavailable
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -1418,6 +1419,7 @@ def test_ai_chat_requires_opt_in_and_active_membership(
                 "available_providers": [],
                 "enabled": False,
                 "can_manage": True,
+                "shared_available": False,
             }
             assert (await client.post(f"{base}/chat", json=body)).status_code == 403
             assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 409
@@ -1434,6 +1436,7 @@ def test_ai_chat_requires_opt_in_and_active_membership(
                 "available_providers": ["openai"],
                 "enabled": True,
                 "can_manage": False,
+                "shared_available": False,
             }
             current_identity[0] = identity
             invalid = await client.post(f"{base}/chat", json={**body, "consent": False})
@@ -1475,6 +1478,98 @@ def test_ai_chat_requires_opt_in_and_active_membership(
         pool.close()
     with tenant_transaction(app_conn, TenantContext(tenant_id, internal_user_id(member))) as scoped:
         assert scoped.execute("UPDATE easyquery.ai_settings SET enabled = false").rowcount == 0
+
+
+def test_shared_ai_uses_bound_session_and_organization_authorization(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, _, app_dsn = database
+    tenant_id = uuid4()
+    identity = VerifiedToken("https://id.example", "shared-user", "", None, False, None)
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'shared-ai-test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'admin')",
+        (tenant_id, internal_user_id(identity)),
+    )
+    saved: dict[str, object] = {}
+    calls: list[str] = []
+
+    def fake_forward(request: Request, operation: str, data: dict[str, object]) -> object:
+        assert request.state.odn_ticket == "bound-ticket"
+        assert request.state.odn_verifier == "bound-verifier"
+        calls.append(operation)
+        if operation == "settings/save":
+            settings = data["settings"]
+            assert isinstance(settings, dict)
+            assert settings["api_key"] == "synthetic-secret"
+            saved.update(provider=settings["provider"], model=settings["model"], key_hint="…cret")
+        if operation == "chat":
+            return {
+                "text": "SELECT 1",
+                "model": "shared-model",
+                "key_source": "user",
+                "truncated": None,
+            }
+        return saved or None
+
+    monkeypatch.setenv("EASYQUERY_SHARED_AI_ENABLED", "true")
+    monkeypatch.delenv("EASYQUERY_AI_ENABLED", raising=False)
+    monkeypatch.setattr(api.shared_ai, "forward", fake_forward)
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    def bound_identity(request: Request) -> VerifiedToken:
+        request.state.odn_ticket = "bound-ticket"
+        request.state.odn_verifier = "bound-verifier"
+        return identity
+
+    app.dependency_overrides[require_identity] = bound_identity
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            base = f"/api/organizations/{tenant_id}/ai"
+            assert (await client.get(f"{base}/config")).json()["shared_available"] is True
+            body = {
+                "settings": {
+                    "provider": "openai",
+                    "model": "shared-model",
+                    "api_key": "synthetic-secret",
+                }
+            }
+            result = await client.post(f"{base}/shared/settings/save", json=body)
+            assert result.status_code == 200 and "synthetic-secret" not in result.text
+            assert (await client.post(f"{base}/shared/settings", json={})).json()[
+                "model"
+            ] == "shared-model"
+            chat = {"consent": True, "messages": [{"role": "user", "content": "hello"}]}
+            assert (await client.post(f"{base}/shared-chat", json=chat)).status_code == 403
+            assert (await client.put(f"{base}/config", json={"enabled": True})).status_code == 200
+            assert (
+                await client.post(f"{base}/shared-chat", json={**chat, "consent": False})
+            ).status_code == 422
+            assert (await client.post(f"{base}/shared-chat", json=chat)).json()[
+                "text"
+            ] == "SELECT 1"
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = false WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, internal_user_id(identity)),
+            )
+            assert (await client.post(f"{base}/shared/settings", json={})).status_code == 403
+            assert calls == ["settings/save", "settings", "chat"]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
 
 
 def test_membership_directory_and_pooled_context_reset(
