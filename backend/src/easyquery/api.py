@@ -1,14 +1,19 @@
 """HTTP API for health and authenticated tenant discovery."""
 
 import base64
+import csv
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from hashlib import sha256
+from itertools import chain
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -17,7 +22,7 @@ import httpx
 import psycopg
 from cryptography.exceptions import InvalidTag
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Path, Query, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
@@ -29,6 +34,7 @@ from easyquery.identity.auth import (
     require_identity,
     trusted_issuers,
 )
+from easyquery.identity.odn import odn_config, validate_odn_ticket
 from easyquery.identity.oidc import InvalidToken, VerifiedToken
 from easyquery.policy import SqlPolicy
 from easyquery.results import ResultStore, ResultStoreError, configured_result_store
@@ -237,19 +243,157 @@ def start_oidc_login(
         }
     )
     separator = "&" if "?" in config["authorization_endpoint"] else "?"
-    return RedirectResponse(config["authorization_endpoint"] + separator + query, status_code=302)
+    response = RedirectResponse(
+        config["authorization_endpoint"] + separator + query, status_code=302
+    )
+    response.set_cookie(
+        "__Host-easyquery-oidc-" + sha256(state.encode("ascii")).hexdigest(),
+        state,
+        max_age=300,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+@app.get("/auth/odn/start")
+def start_odn_login(
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> RedirectResponse:
+    origin, _ = odn_config()
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
+    state_hash = sha256(state.encode("ascii")).digest()
+    with conn.transaction():
+        conn.execute("DELETE FROM easyquery.oidc_login_transactions WHERE expires_at <= now()")
+        active = conn.execute(
+            "SELECT count(*) FROM easyquery.oidc_login_transactions WHERE expires_at > now()"
+        ).fetchone()
+        if active is None or active[0] >= 10_000:
+            raise HTTPException(status_code=503, detail="Login capacity is unavailable")
+        conn.execute(
+            """
+            INSERT INTO easyquery.oidc_login_transactions
+                (state_hash, issuer, nonce, code_verifier, expires_at)
+            VALUES (%s, %s, %s, %s, now() + interval '5 minutes')
+            """,
+            (state_hash, origin + "/ide-sso", nonce, verifier),
+        )
+    challenge = base64.urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=")
+    response = RedirectResponse(
+        origin
+        + "/auth/ide?"
+        + urlencode({"state": state, "nonce": nonce, "challenge": challenge.decode("ascii")}),
+        status_code=302,
+    )
+    response.set_cookie(
+        "__Host-easyquery-odn-" + state_hash.hex(),
+        state,
+        max_age=300,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.get("/auth/odn/callback")
+def complete_odn_login(
+    ticket: Annotated[str, Query(min_length=1, max_length=16384, pattern=r"^[A-Za-z0-9_-]+$")],
+    state: Annotated[str, Query(min_length=32, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")],
+    request: Request,
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> RedirectResponse:
+    state_hash = sha256(state.encode("ascii")).digest()
+    cookie_name = "__Host-easyquery-odn-" + state_hash.hex()
+    if request.cookies.get(cookie_name) != state:
+        raise HTTPException(status_code=400, detail="Login state is invalid or expired")
+    with conn.transaction():
+        transaction = conn.execute(
+            """
+            DELETE FROM easyquery.oidc_login_transactions
+            WHERE state_hash = %s AND expires_at > now()
+            RETURNING issuer, nonce, code_verifier
+            """,
+            (state_hash,),
+        ).fetchone()
+    if transaction is None:
+        raise HTTPException(status_code=400, detail="Login state is invalid or expired")
+    issuer, nonce, verifier = transaction
+    identity, actual_nonce, expires_at = validate_odn_ticket(ticket, verifier)
+    if identity.issuer != issuer or not secrets.compare_digest(actual_nonce, nonce):
+        raise HTTPException(status_code=401, detail="ODN authorization does not match login")
+    user_id = internal_user_id(identity)
+    with membership_transaction(conn, user_id) as scoped:
+        membership = scoped.execute("SELECT id FROM easyquery.organizations LIMIT 1").fetchone()
+    if membership is None:
+        raise HTTPException(status_code=403, detail="IDE organization membership required")
+    max_age = min(_BROWSER_SESSION_SECONDS, expires_at - int(time.time()))
+    if max_age <= 0:
+        raise HTTPException(status_code=401, detail="ODN authorization has expired")
+    raw_session = secrets.token_urlsafe(32)
+    with conn.transaction():
+        conn.execute(
+            "DELETE FROM easyquery.browser_sessions WHERE expires_at <= now() OR revoked_at IS NOT NULL"
+        )
+        conn.execute(
+            """
+            INSERT INTO easyquery.browser_sessions
+                (session_hash, issuer, subject, user_id, external_id, email, email_verified, name,
+                 expires_at, odn_ticket, odn_verifier)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                    now() + make_interval(secs => %s), %s, %s)
+            """,
+            (
+                sha256(raw_session.encode("ascii")).digest(),
+                identity.issuer,
+                identity.subject,
+                user_id,
+                identity.external_id,
+                identity.email,
+                identity.email_verified,
+                identity.name,
+                max_age,
+                ticket,
+                verifier,
+            ),
+        )
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(
+        "easyquery_session",
+        raw_session,
+        max_age=max_age,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    response.delete_cookie(cookie_name, path="/", httponly=True, secure=True, samesite="lax")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/auth/oidc/callback")
 async def complete_oidc_login(
     code: Annotated[str, Query(min_length=1, max_length=4096)],
     state: Annotated[str, Query(min_length=20, max_length=256)],
+    request: Request,
     conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
 ) -> RedirectResponse:
     try:
         state_hash = sha256(state.encode("ascii")).digest()
     except UnicodeEncodeError:
         raise HTTPException(status_code=400, detail="OIDC state is invalid") from None
+    cookie_name = "__Host-easyquery-oidc-" + state_hash.hex()
+    if request.cookies.get(cookie_name) != state:
+        raise HTTPException(status_code=400, detail="OIDC state is invalid or expired")
     with conn.transaction():
         transaction = conn.execute(
             """
@@ -330,6 +474,7 @@ async def complete_oidc_login(
         samesite="lax",
         path="/",
     )
+    response.delete_cookie(cookie_name, path="/", httponly=True, secure=True, samesite="lax")
     return response
 
 
@@ -344,6 +489,18 @@ def browser_session(
         "email_verified": identity.email_verified,
         "name": identity.name,
     }
+
+
+@app.get("/auth/preview", status_code=204)
+def preview_access(
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> Response:
+    with membership_transaction(conn, internal_user_id(identity)) as scoped:
+        membership = scoped.execute("SELECT id FROM easyquery.organizations LIMIT 1").fetchone()
+    if membership is None:
+        raise HTTPException(status_code=403, detail="IDE organization membership required")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/auth/logout", status_code=204)
@@ -858,23 +1015,23 @@ def get_query(
     return QueryView(id=row[0], status=row[1], error_code=row[2])
 
 
-@app.get("/api/organizations/{tenant_id}/queries/{job_id}/rows")
-def get_query_rows(
-    tenant_id: Annotated[UUID, Path()],
-    job_id: Annotated[UUID, Path()],
-    identity: Annotated[VerifiedToken, Depends(require_identity)],
-    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
-    offset: Annotated[int, Query(ge=0, le=10_000_000)] = 0,
-    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
-) -> dict[str, object]:
+def _read_result_snapshot(
+    tenant_id: UUID,
+    job_id: UUID,
+    identity: VerifiedToken,
+    conn: psycopg.Connection[tuple[Any, ...]],
+) -> tuple[list[dict[str, str]], list[list[object]], int, int, bool, datetime]:
     context = _tenant_context(tenant_id, identity)
     try:
         with tenant_transaction(conn, context) as scoped:
             row = scoped.execute(
                 """
-                SELECT id, object_key, schema, row_count, byte_count
-                FROM easyquery.result_snapshots
-                WHERE tenant_id = %s AND job_id = %s AND expires_at > now()
+                SELECT s.id, s.object_key, s.schema, s.row_count, s.byte_count, s.expires_at
+                FROM easyquery.result_snapshots s
+                JOIN easyquery.query_jobs j ON j.tenant_id = s.tenant_id AND j.id = s.job_id
+                JOIN easyquery.connection_profiles p
+                  ON p.tenant_id = j.tenant_id AND p.id = j.connection_id
+                WHERE s.tenant_id = %s AND s.job_id = %s AND s.expires_at > now()
                 """,
                 (tenant_id, job_id),
             ).fetchone()
@@ -884,7 +1041,7 @@ def get_query_rows(
         ) from None
     if row is None:
         raise HTTPException(status_code=404, detail="Result snapshot not found")
-    snapshot_id, object_key, schema, row_count, byte_count = row
+    snapshot_id, object_key, schema, row_count, byte_count, expires_at = row
     if object_key != snapshot_id.hex:
         raise HTTPException(status_code=500, detail="Result snapshot metadata is invalid")
     store = _result_store()
@@ -904,12 +1061,35 @@ def get_query_rows(
     if (
         not isinstance(payload, dict)
         or payload.get("schema") != schema
+        or not isinstance(schema, list)
+        or any(
+            not isinstance(column, dict)
+            or not isinstance(column.get("name"), str)
+            or not isinstance(column.get("type"), str)
+            for column in schema
+        )
         or not isinstance(payload.get("rows"), list)
         or len(payload["rows"]) != row_count
+        or any(not isinstance(item, list) or len(item) != len(schema) for item in payload["rows"])
         or not isinstance(payload.get("truncated"), bool)
+        or not isinstance(expires_at, datetime)
     ):
         raise HTTPException(status_code=500, detail="Stored result snapshot is invalid")
-    rows = payload["rows"]
+    return schema, payload["rows"], row_count, byte_count, payload["truncated"], expires_at
+
+
+@app.get("/api/organizations/{tenant_id}/queries/{job_id}/rows")
+def get_query_rows(
+    tenant_id: Annotated[UUID, Path()],
+    job_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+    offset: Annotated[int, Query(ge=0, le=10_000_000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> dict[str, object]:
+    schema, rows, row_count, byte_count, truncated, _ = _read_result_snapshot(
+        tenant_id, job_id, identity, conn
+    )
     return {
         "job_id": str(job_id),
         "schema": schema,
@@ -917,9 +1097,50 @@ def get_query_rows(
         "offset": offset,
         "row_count": row_count,
         "byte_count": byte_count,
-        "truncated": payload["truncated"],
+        "truncated": truncated,
         "has_more": offset + limit < len(rows),
     }
+
+
+@app.get("/api/organizations/{tenant_id}/queries/{job_id}/export")
+def export_query_results(
+    tenant_id: Annotated[UUID, Path()],
+    job_id: Annotated[UUID, Path()],
+    identity: Annotated[VerifiedToken, Depends(require_identity)],
+    conn: Annotated[psycopg.Connection[tuple[Any, ...]], Depends(database_connection)],
+) -> StreamingResponse:
+    schema, rows, _, _, truncated, expires_at = _read_result_snapshot(
+        tenant_id, job_id, identity, conn
+    )
+
+    def csv_rows() -> Iterator[str]:
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        header: list[object] = [column["name"] for column in schema]
+        for values in chain((header,), rows):
+            writer.writerow(
+                [
+                    json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    if isinstance(value, (dict, list, bool))
+                    else value
+                    for value in values
+                ]
+            )
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+
+    return StreamingResponse(
+        csv_rows(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="easyquery-{job_id}.csv"',
+            "Cache-Control": "no-store",
+            "X-EasyQuery-Result-Truncated": str(truncated).lower(),
+            "X-EasyQuery-Result-Expires-At": expires_at.isoformat(),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post(

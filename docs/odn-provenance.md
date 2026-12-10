@@ -12,3 +12,5 @@ The project team confirmed on 2026-12-09 that it is the same team as ODN and aut
 | `backend/tests/platform/test_mysql_connector.py` | ODN `f36ce0cca710588bbcca96c40e4ee508bc78e9a3` | [Destination tests](../backend/tests/test_egress.py) | Adapted destination approval cases to test the reusable guard without the MySQL connector. |
 
 ODN had no tracked `NOTICE` file at that revision. Record further copied components and modifications here before distributing them.
+
+The captured-result CSV endpoint follows ODN's artifact-download workflow but is independently implemented for EasyQuery's encrypted JSON snapshots. ODN's worker uses Arrow CSV for Arrow artifacts; that implementation was not copied because the storage format differs.

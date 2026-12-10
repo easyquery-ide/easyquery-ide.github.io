@@ -11,6 +11,7 @@ from fastapi import Cookie, Header, HTTPException, Request
 from psycopg import Error as PsycopgError
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from easyquery.identity.odn import validate_odn_ticket
 from easyquery.identity.oidc import InvalidToken, TokenVerifier, TrustedIssuers, VerifiedToken
 
 _USER_NAMESPACE = UUID("6711e4df-9519-4953-8ceb-640a91134f83")
@@ -119,7 +120,7 @@ def require_identity(
         with pool.connection(timeout=5) as conn:
             row = conn.execute(
                 """
-                SELECT issuer, subject, external_id, email, email_verified, name
+                SELECT issuer, subject, external_id, email, email_verified, name, odn_ticket, odn_verifier
                 FROM easyquery.browser_sessions
                 WHERE session_hash = %s AND expires_at > now() AND revoked_at IS NULL
                 """,
@@ -131,7 +132,14 @@ def require_identity(
         raise HTTPException(status_code=503, detail="Session service is unavailable") from None
     if row is None:
         raise HTTPException(status_code=401, detail="Session is invalid or expired")
-    issuer, subject, external_id, email, email_verified, name = row
+    issuer, subject, external_id, email, email_verified, name, odn_ticket, odn_verifier = row
+    if odn_ticket is not None:
+        if not isinstance(odn_ticket, str) or not isinstance(odn_verifier, str):
+            raise HTTPException(status_code=503, detail="Session service is unavailable")
+        identity, _, _ = validate_odn_ticket(odn_ticket, odn_verifier)
+        if identity.issuer != issuer or identity.subject != subject:
+            raise HTTPException(status_code=401, detail="ODN authorization is no longer valid")
+        return identity
     return VerifiedToken(
         issuer=issuer,
         subject=subject,

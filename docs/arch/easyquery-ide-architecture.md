@@ -91,7 +91,7 @@ GitHub Pages may host project documentation and a landing page; it is static hos
 - **Shell:** resizable Explorer on the left, editor tabs in the center, results below, collapsible chat on the right. Persist pane preferences locally; keyboard navigation and visible focus are required. On narrow screens show one pane at a time rather than making the editor unusable.
 - **Explorer:** connection selection and lazy catalog tree; fetch child objects and columns on expansion. Never fetch the entire catalog as a prerequisite to opening the IDE.
 - **Editor:** CodeMirror with dialect-aware highlighting, formatting, completion from authorized metadata, selected-statement run, tabs, dirty state, and save. Clarify selected SQL versus the whole editor before execution; v1 accepts one read-only statement.
-- **Results:** render typed column metadata and bounded pages, loading/error/empty states, elapsed time, row count, truncation and cancellation status. Virtualize or page the visible grid; do not hold an unbounded result in browser memory. Export the **captured, capped result**, not a fresh database query, and label truncation.
+- **Results:** render typed column metadata and bounded pages, loading/error/empty states, elapsed time, row count, truncation and cancellation status. Virtualize or page the visible grid; do not hold an unbounded result in browser memory. Export the **captured, capped result**, not a fresh database query, and label truncation. Warn users that raw CSV values may be interpreted as spreadsheet formulas and that spreadsheet imports can alter precision.
 - **Chat and inline assist:** share the active connection and explicitly selected table/query context. Opening proposed SQL in a tab does not run it. Inline edits show a diff, reject stale proposals when the editor changes, and accept as one undoable operation. Keep chat optional and separate from editor execution state.
 
 ### Backend
@@ -146,7 +146,7 @@ Suggested v1 API (illustrative, versioned under `/api/v1`):
 | `POST /queries/check` | Validate and estimate without executing; return a structured verdict, estimate or unknown cost, and any confirmation requirement. |
 | `POST /queries` | Submit one statement; return job ID and initial status, or a structured rejection/confirmation challenge. |
 | `GET /queries/{id}`, `POST /queries/{id}/cancel` | Poll status or request cancellation; distinguish rejection, timeout, failure, interruption and unknown outcome. |
-| `GET /queries/{id}/rows`, `GET /queries/{id}/export` | Page or export the same captured snapshot; include schema, truncation and expiration. |
+| `GET /queries/{id}/rows`, `GET /queries/{id}/export` | Page or export the same captured snapshot. CSV export includes truncation and expiration response headers. |
 | `GET/POST/PATCH/DELETE /saved-queries` | Save and manage SQL independently of a chat session. |
 | `POST /ai/chat`, `POST /ai/sql-proposals` | Return streamed progress or a structured proposal and errors; neither endpoint executes SQL. |
 
@@ -219,7 +219,7 @@ Test in layers: unit tests for policy, type conversion and state transitions; co
 
 ## 10. Remaining decisions before implementation
 
-1. **Managed hosting:** Google Cloud is selected as the managed-hosting target. Google Cloud KMS and Cloud Storage adapters are implemented, but not live-cloud validated. Cloud Run, Cloud SQL, storage IAM/operations and the production OIDC provider remain deployment decisions; establish data-processing and residency requirements.
+1. **Managed hosting:** The owner requested an initial deployment on the existing ODN server; its hosting environment and the relationship to the previously selected Google Cloud managed-hosting target remain to be verified. Google Cloud KMS and Cloud Storage adapters are implemented, but not live-cloud validated. Runtime, database, storage IAM/operations and the production OIDC provider remain deployment decisions; establish data-processing and residency requirements.
 2. **AI policies:** Confirm approved model/provider terms, administrator defaults, endpoint allowlists and budgets. ODN's provider list is the target, not proof every integration is already available here.
 3. **Open source:** Confirm the copyright owner and authority to publish/extract ODN code; adopt the recommended license and contribution policy described in [open-source governance](../open-source-governance.md).
 4. **Writes:** Design authorization, transaction and approval behavior for the next release before implementation.

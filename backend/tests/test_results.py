@@ -1,6 +1,7 @@
 import json
 import os
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -221,6 +222,7 @@ def test_result_rows_api_returns_service_unavailable_on_store_outage(
         [{"name": "value", "type": "STRING"}],
         1,
         8,
+        datetime.now(UTC),
     )
     unavailable_store = Mock()
     unavailable_store.read.side_effect = ResultStoreError("storage unavailable")

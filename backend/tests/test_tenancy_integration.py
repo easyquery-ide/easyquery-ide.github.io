@@ -1,7 +1,9 @@
 """Integration tests require a disposable PostgreSQL database named easyquery_test."""
 
 import asyncio
+import csv
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -411,7 +413,7 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
     tmp_path: Path,
 ) -> None:
     owner, _, app_dsn = database
-    tenant_id, connection_id, job_id, snapshot_id = (uuid4() for _ in range(4))
+    tenant_id, other_tenant_id, connection_id, job_id, snapshot_id = (uuid4() for _ in range(5))
     identity = VerifiedToken(
         issuer="https://id.example",
         subject="result-owner",
@@ -431,16 +433,26 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
     user_id = internal_user_id(identity)
     other_user_id = internal_user_id(other_identity)
     owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'result-api')", (tenant_id,))
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'other')", (other_tenant_id,))
     owner.execute(
         "INSERT INTO easyquery.memberships (tenant_id, user_id, role) "
         "VALUES (%s, %s, 'member'), (%s, %s, 'member')",
         (tenant_id, user_id, tenant_id, other_user_id),
     )
     owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+        (other_tenant_id, user_id),
+    )
+    owner.execute(
         "INSERT INTO easyquery.connection_profiles "
         "(id, tenant_id, owner_id, name, dialect, host, port, username, database_name) "
         "VALUES (%s, %s, %s, 'source', 'postgres', 'db.example', 5432, 'readonly', 'sales')",
-        (connection_id, tenant_id, user_id),
+        (connection_id, tenant_id, other_user_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.connection_grants "
+        "(tenant_id, connection_id, user_id, granted_by) VALUES (%s, %s, %s, %s)",
+        (tenant_id, connection_id, user_id, other_user_id),
     )
     owner.execute(
         "INSERT INTO easyquery.query_jobs "
@@ -448,9 +460,20 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
         "VALUES (%s, %s, %s, %s, 'result-api-job', 'SELECT 1', 'succeeded')",
         (job_id, tenant_id, user_id, connection_id),
     )
-    schema = [{"name": "value", "type": "STRING"}]
+    schema = [
+        {"name": "value", "type": "STRING"},
+        {"name": "value", "type": "JSON"},
+        {"name": "=header", "type": "NUMERIC"},
+    ]
     payload, row_count, _, _ = encode_snapshot(
-        schema, [["first"], ["second"]], max_rows=10, max_bytes=1024
+        schema,
+        [
+            ["=SUM(1,2)", {"a": [1, None]}, "12345678901234567890.123"],
+            ['second,\n"quoted"', None, ""],
+            ["not captured", [], "0"],
+        ],
+        max_rows=2,
+        max_bytes=1024,
     )
     key = bytes(range(32))
     monkeypatch.setenv("EASYQUERY_SECRET_KEYS", json.dumps({"result-key": key.hex()}))
@@ -490,29 +513,95 @@ def test_result_rows_api_pages_only_the_owning_user_snapshot(
     app.dependency_overrides[require_identity] = lambda: current_identity[0]
     app.dependency_overrides[database_connection] = pooled_connection
 
-    async def request() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+    async def request() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            path = f"/api/organizations/{tenant_id}/queries/{job_id}"
             page = await client.get(
-                f"/api/organizations/{tenant_id}/queries/{job_id}/rows",
+                f"{path}/rows",
                 params={"offset": 1, "limit": 1},
             )
+            exported = await client.get(f"{path}/export")
+            assert page.status_code == 200
+            assert page.json()["rows"] == [['second,\n"quoted"', None, ""]]
+            assert page.json()["has_more"] is False
+            assert exported.status_code == 200
+            assert exported.headers["content-type"].startswith("text/csv")
+            assert exported.headers["content-disposition"].endswith(f'{job_id}.csv"')
+            assert exported.headers["cache-control"] == "no-store"
+            assert exported.headers["x-easyquery-result-truncated"] == "true"
+            assert exported.headers["x-easyquery-result-expires-at"]
+            assert list(csv.reader(io.StringIO(exported.text, newline=""))) == [
+                ["value", "value", "=header"],
+                ["=SUM(1,2)", '{"a":[1,null]}', "12345678901234567890.123"],
+                ['second,\n"quoted"', "", ""],
+            ]
+            empty_id = uuid4()
+            empty_payload, _, _, _ = encode_snapshot(schema, [], max_rows=2, max_bytes=1024)
+            empty_bytes = store.write(empty_id, tenant_id, user_id, job_id, empty_payload)
+            owner.execute(
+                "UPDATE easyquery.result_snapshots "
+                "SET id = %s, object_key = %s, row_count = 0, byte_count = %s WHERE id = %s",
+                (empty_id, empty_id.hex, empty_bytes, snapshot_id),
+            )
+            empty = await client.get(f"{path}/export")
+            assert empty.status_code == 200
+            assert empty.headers["x-easyquery-result-truncated"] == "false"
+            assert list(csv.reader(io.StringIO(empty.text, newline=""))) == [
+                ["value", "value", "=header"]
+            ]
+            owner.execute(
+                "UPDATE easyquery.result_snapshots "
+                "SET id = %s, object_key = %s, row_count = %s, byte_count = %s WHERE id = %s",
+                (snapshot_id, snapshot_id.hex, row_count, byte_count, empty_id),
+            )
+            assert (
+                await client.get(f"/api/organizations/{other_tenant_id}/queries/{job_id}/export")
+            ).status_code == 404
             current_identity[0] = other_identity
-            denied = await client.get(f"/api/organizations/{tenant_id}/queries/{job_id}/rows")
+            assert (await client.get(f"{path}/rows")).status_code == 404
+            assert (await client.get(f"{path}/export")).status_code == 404
             current_identity[0] = identity
+            owner.execute(
+                "DELETE FROM easyquery.connection_grants "
+                "WHERE tenant_id = %s AND connection_id = %s AND user_id = %s",
+                (tenant_id, connection_id, user_id),
+            )
+            assert (await client.get(f"{path}/rows")).status_code == 404
+            assert (await client.get(f"{path}/export")).status_code == 404
+            owner.execute(
+                "INSERT INTO easyquery.connection_grants "
+                "(tenant_id, connection_id, user_id, granted_by) VALUES (%s, %s, %s, %s)",
+                (tenant_id, connection_id, user_id, other_user_id),
+            )
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = false WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            assert (await client.get(f"{path}/export")).status_code == 403
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = true WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            owner.execute(
+                "UPDATE easyquery.result_snapshots SET expires_at = now() - interval '1 second' "
+                "WHERE id = %s",
+                (snapshot_id,),
+            )
+            assert (await client.get(f"{path}/export")).status_code == 404
+            owner.execute(
+                "UPDATE easyquery.result_snapshots SET expires_at = now() + interval '1 hour' "
+                "WHERE id = %s",
+                (snapshot_id,),
+            )
             unavailable_store = Mock()
             unavailable_store.read.side_effect = ResultStoreError("storage unavailable")
             monkeypatch.setattr(api, "_result_store", lambda: unavailable_store)
-            unavailable = await client.get(f"/api/organizations/{tenant_id}/queries/{job_id}/rows")
-            return page, denied, unavailable
+            assert (await client.get(f"{path}/rows")).status_code == 503
+            assert (await client.get(f"{path}/export")).status_code == 503
 
     try:
-        page, denied, unavailable = asyncio.run(request())
-        assert page.status_code == 200
-        assert page.json()["rows"] == [["second"]]
-        assert page.json()["has_more"] is False
-        assert denied.status_code == 404
-        assert unavailable.status_code == 503
+        asyncio.run(request())
     finally:
         app.dependency_overrides.clear()
         pool.close()
@@ -1305,6 +1394,141 @@ def test_postgres_query_termination_releases_quota(
     ).fetchone() == (0,)
 
 
+def test_odn_handoff_is_browser_bound_and_revalidates_access(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, _, app_dsn = database
+    origin = "https://odn.example"
+    monkeypatch.setenv("EASYQUERY_ODN_SSO_ORIGIN", origin)
+    monkeypatch.setenv("EASYQUERY_ODN_SSO_CLIENT_SECRET", "s" * 48)
+    monkeypatch.setenv("EASYQUERY_PUBLIC_ORIGIN", "https://easyquery.test")
+    odn_tenant, odn_user, ide_tenant = uuid4(), uuid4(), uuid4()
+    identity = VerifiedToken(
+        issuer=origin + "/ide-sso",
+        subject=f"{odn_tenant}:{odn_user}",
+        external_id="",
+        email="user@example.test",
+        email_verified=True,
+        name="User",
+    )
+    expected_nonce = [""]
+    revoked = [False]
+    calls: list[tuple[str, str]] = []
+
+    def validate(ticket: str, verifier: str) -> tuple[VerifiedToken, str, int]:
+        calls.append((ticket, verifier))
+        if revoked[0]:
+            raise api.HTTPException(status_code=401, detail="ODN authorization is no longer valid")
+        return identity, expected_nonce[0], int(time.time()) + 600
+
+    monkeypatch.setattr(api, "validate_odn_ticket", validate)
+    monkeypatch.setattr("easyquery.identity.auth.validate_odn_ticket", validate)
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    app.dependency_overrides.clear()
+    app.dependency_overrides[database_connection] = pooled_connection
+    app.state.database_pool = pool
+
+    async def flow() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://easyquery.test"
+        ) as client:
+
+            async def begin() -> str:
+                start = await client.get("/auth/odn/start", follow_redirects=False)
+                assert start.status_code == 302
+                assert start.headers["location"].startswith(origin + "/auth/ide?")
+                params = parse_qs(urlsplit(start.headers["location"]).query)
+                expected_nonce[0] = params["nonce"][0]
+                state = params["state"][0]
+                assert "HttpOnly" in start.headers["set-cookie"]
+                assert "Secure" in start.headers["set-cookie"]
+                return state
+
+            state = await begin()
+            async with httpx.AsyncClient(
+                transport=transport, base_url="https://easyquery.test"
+            ) as other:
+                wrong_browser = await other.get(
+                    "/auth/odn/callback", params={"state": state, "ticket": "ticket"}
+                )
+                assert wrong_browser.status_code == 400
+                assert calls == []
+            no_membership = await client.get(
+                "/auth/odn/callback", params={"state": state, "ticket": "ticket"}
+            )
+            assert no_membership.status_code == 403
+            assert (
+                await client.get("/auth/odn/callback", params={"state": state, "ticket": "ticket"})
+            ).status_code == 400
+
+            owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'ide')", (ide_tenant,))
+            owner.execute(
+                "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+                (ide_tenant, internal_user_id(identity)),
+            )
+            state = await begin()
+            mismatch = expected_nonce[0]
+            expected_nonce[0] = "wrong" * 9
+            assert (
+                await client.get("/auth/odn/callback", params={"state": state, "ticket": "ticket"})
+            ).status_code == 401
+            expected_nonce[0] = mismatch
+
+            state = await begin()
+            owner.execute(
+                "UPDATE easyquery.oidc_login_transactions SET expires_at = now() - interval '1 second' "
+                "WHERE state_hash = %s",
+                (hashlib.sha256(state.encode("ascii")).digest(),),
+            )
+            assert (
+                await client.get("/auth/odn/callback", params={"state": state, "ticket": "ticket"})
+            ).status_code == 400
+
+            state = await begin()
+            callback = await client.get(
+                "/auth/odn/callback", params={"state": state, "ticket": "ticket"}
+            )
+            assert callback.status_code == 303
+            assert (
+                await client.get("/auth/odn/callback", params={"state": state, "ticket": "ticket"})
+            ).status_code == 400
+            session = await client.get("/auth/session")
+            assert session.status_code == 200
+            assert session.json()["id"] == str(internal_user_id(identity))
+            assert (await client.get("/auth/preview")).status_code == 204
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = false WHERE tenant_id = %s AND user_id = %s",
+                (ide_tenant, internal_user_id(identity)),
+            )
+            assert (await client.get("/auth/preview")).status_code == 403
+            owner.execute(
+                "UPDATE easyquery.memberships SET active = true WHERE tenant_id = %s AND user_id = %s",
+                (ide_tenant, internal_user_id(identity)),
+            )
+            revoked[0] = True
+            assert (await client.get("/auth/session")).status_code == 401
+            logout = await client.post("/auth/logout", headers={"Origin": "https://easyquery.test"})
+            assert logout.status_code == 204
+            assert owner.execute("SELECT count(*) FROM easyquery.browser_sessions").fetchone() == (
+                0,
+            )
+
+    try:
+        asyncio.run(flow())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
+        app.state.database_pool = None
+
+
 def test_oidc_browser_login_uses_pkce_nonce_and_revocable_sessions(
     database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1406,6 +1630,11 @@ def test_oidc_browser_login_uses_pkce_nonce_and_revocable_sessions(
                 params={"issuer": issuer},
                 follow_redirects=False,
             )
+            state_cookie = start.headers["set-cookie"]
+            assert "__Host-easyquery-oidc-" in state_cookie
+            assert "HttpOnly" in state_cookie and "Secure" in state_cookie
+            assert "SameSite=lax" in state_cookie and "Path=/" in state_cookie
+            assert "Domain=" not in state_cookie
             params = parse_qs(urlsplit(start.headers["location"]).query)
             state = params["state"][0]
             nonce = params["nonce"][0]
@@ -1432,6 +1661,16 @@ def test_oidc_browser_login_uses_pkce_nonce_and_revocable_sessions(
                     )
                 }
             )
+            async with original_async_client(
+                transport=transport, base_url="https://easyquery.test"
+            ) as other_browser:
+                misplaced = await other_browser.get(
+                    "/auth/oidc/callback",
+                    params={"code": "authorization-code", "state": state},
+                    follow_redirects=False,
+                )
+                assert misplaced.status_code == 400
+                assert token_exchange_forms == []
             callback = await client.get(
                 "/auth/oidc/callback",
                 params={"code": "authorization-code", "state": state},
@@ -1589,11 +1828,11 @@ def test_database_bootstrap_runs_migrations_as_restricted_role(
     owner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(test_database)))
     try:
         applied = bootstrap_database(dsn, passwords)
-        assert len(applied) == 5
+        assert len(applied) == 6
         with psycopg.connect(dsn, autocommit=True) as bootstrapped:
             assert bootstrapped.execute(
                 "SELECT count(*) FROM easyquery.schema_migrations"
-            ).fetchone() == (5,)
+            ).fetchone() == (6,)
             assert bootstrapped.execute(
                 "SELECT has_database_privilege('easyquery_api', current_database(), 'CONNECT')"
             ).fetchone() == (True,)
@@ -1668,8 +1907,8 @@ def test_migrations_are_idempotent_and_reject_history_changes(
     with pytest.raises(ValueError, match="missing or changed"):
         migrate(owner, tmp_path)
     shutil.copy(MIGRATIONS_DIR / migration.name, migration)
-    (tmp_path / "0006_later.sql").write_text("SELECT 1;")
-    assert migrate(owner, tmp_path) == ["0006_later"]
+    (tmp_path / "0007_later.sql").write_text("SELECT 1;")
+    assert migrate(owner, tmp_path) == ["0007_later"]
     (tmp_path / "0000_earlier.sql").write_text("SELECT 1;")
     with pytest.raises(ValueError, match="out-of-order"):
         migrate(owner, tmp_path)
@@ -1681,12 +1920,12 @@ def test_migration_failure_rolls_back_all_pending_versions(
     owner, _, _ = database
     for migration in MIGRATIONS_DIR.glob("*.sql"):
         shutil.copy(migration, tmp_path / migration.name)
-    (tmp_path / "0006_create.sql").write_text("CREATE TABLE easyquery.temporary_check (id int);")
-    (tmp_path / "0007_fail.sql").write_text("THIS IS NOT SQL;")
+    (tmp_path / "0007_create.sql").write_text("CREATE TABLE easyquery.temporary_check (id int);")
+    (tmp_path / "0008_fail.sql").write_text("THIS IS NOT SQL;")
     with pytest.raises(psycopg.errors.SyntaxError):
         migrate(owner, tmp_path)
     assert owner.execute("SELECT to_regclass('easyquery.temporary_check')").fetchone()[0] is None
-    assert owner.execute("SELECT count(*) FROM easyquery.schema_migrations").fetchone()[0] == 5
+    assert owner.execute("SELECT count(*) FROM easyquery.schema_migrations").fetchone()[0] == 6
 
 
 def test_operator_can_provision_an_oidc_subject(

@@ -25,14 +25,40 @@ The local Compose stack starts:
 5. A disposable sample PostgreSQL **source** database with a read-only test user and local-CA TLS.
 6. An OIDC provider supplied by the operator; a mock provider may be used only for local testing.
 
-Google Cloud is the selected managed-hosting target. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
+The owner requested an initial deployment on the existing ODN server. Google Cloud was previously selected as the managed-hosting target; the server's hosting environment and the eventual managed-service topology have not been verified. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
 
-The project owner reports that an A record for `ide.easyquery.ai` now points to the intended production host. This is DNS setup only: the production deployment target remains Google Cloud managed services, and DNS resolution, TLS, routing and service readiness have not been validated here.
+The owner requested a protected preview at `ide.easyquery.ai` on the existing ODN VM, using ODN identity for Google and Identity Platform password users. A separate cross-host handoff and a production-style preview stack have been implemented and tested locally with synthetic identities, but are **not deployed or validated with real accounts**. DNS resolves to that VM and SSH access has been verified; live routing, TLS and service readiness remain unverified. Do not expose the development stack.
+
+## Protected ODN preview
+
+The handoff keeps the ODN and IDE cookies host-only and independent. The IDE creates a five-minute, browser-bound login transaction with a PKCE verifier and nonce. ODN checks its existing signed-in identity, then issues an opaque, encrypted ticket bound to that verifier; the IDE consumes the login transaction once. The ticket encapsulates the ODN bearer token without exposing it to the browser or IDE, and is stored alongside the verifier in the IDE session database. A separate service credential is required to validate it. On each IDE request ODN re-verifies the bearer and resolves its current tenant and user, so disabled ODN users and suspended ODN organizations are denied. IdP-side revocation is subject to ODN's existing token-verification behavior. The IDE session ends no later than the ODN bearer token expiry (at most one hour); starting sign-in again can use an existing ODN session. IDE logout does not log out ODN, and ODN logout does not revoke the already-issued IDE session.
+
+The preview requires at least one separately provisioned active IDE membership. ODN demo sessions cannot sign in. The ODN identity key is the ODN origin plus `/ide-sso` as issuer and `<ODN tenant UUID>:<ODN user UUID>` as subject; no email-based account merging or automatic organization creation occurs.
+
+### Configuration and provisioning
+
+The following describes the implemented preview, **not a completed production deployment**. Install and test the coordinated ODN API, frontend, Compose and Caddy changes before enabling the route. Obtain the two UUIDs from the signed-in ODN user's `/api/odn/me` response. Provision users only with their authorization; do not copy credentials or bearer tokens.
+
+1. In ODN, set `ODN_IDE_CALLBACK_URL` to the exact IDE HTTPS URL ending in `/auth/odn/callback`, `ODN_IDE_SSO_TICKET_KEY` to a new 32-byte random key encoded as 64 hex characters, and `ODN_IDE_SSO_CLIENT_SECRET` to a different, random base64url service credential of at least 32 characters. Neither key is the ODN session secret. Keep both in the operator's secret store and restrict access.
+2. In a separate, owner-only preview environment file, set `EASYQUERY_PUBLIC_ORIGIN` to the exact IDE HTTPS origin, `EASYQUERY_ODN_SSO_ORIGIN` to the exact ODN HTTPS origin, and `EASYQUERY_ODN_SSO_CLIENT_SECRET` to the same service credential. Set `POSTGRES_PASSWORD` and all six `EASYQUERY_*_DATABASE_PASSWORD` values required by [`compose.preview.yaml`](../../compose.preview.yaml) to independent random URL-safe passwords of at least 32 characters. Back up these settings securely.
+3. Configure `ODN_IDE_HOSTNAME` for the shared Caddy container only after the preview is reachable on the existing ODN Docker network. Its default is `ide.localhost`; the optional route forwards only to the isolated preview proxy. The preview has no published host port and exposes only the sign-in routes and organization-list API. It does not expose connection or query APIs, start a worker, or run the Vite development server.
+4. Start the isolated preview with `docker compose --env-file /secure/path/preview.env -f compose.preview.yaml up -d --build`, after confirming the network named by `ODN_PROXY_NETWORK` exists. Provision each authorized IDE member using the operator profile:
+
+   ```sh
+   docker compose --env-file /secure/path/preview.env -f compose.preview.yaml run --rm provision-member \
+     --tenant-id IDE_ORGANIZATION_UUID --organization "Organization name" \
+     --issuer https://easyquery.ai/ide-sso --subject ODN_TENANT_UUID:ODN_USER_UUID --role member
+   ```
+
+   Use the same IDE organization UUID for members of one IDE organization. The issuer must use the configured ODN origin, not the IDE origin.
+5. Before exposing real data or calling this production-ready, validate TLS, both real account types, browser binding/replay, disabled-user and membership revocation, local logout, unauthorized paths, backups, resource limits and ODN health. A user without IDE membership is refused. Rotating either handoff key invalidates existing tickets; coordinate rotation and reauthentication. The preview has no SQL workspace or AI features and is not the M0–M2 release.
+
+To roll back, remove or disable the `ODN_IDE_HOSTNAME` route in the managed proxy configuration, reload Caddy using the operator's validated procedure, and stop only the isolated preview services. Preserve the metadata volume and secret backups; do not remove ODN services or volumes. Revert the ODN integration through a coordinated release rather than editing only a transient server file.
 
 ## Implemented backend capabilities and configuration
 
 The current backend supports bearer-token verification and browser OIDC login
-with PKCE, one-time state, nonce validation, server-side hashed sessions,
+with PKCE, one-time browser-bound state, nonce validation, server-side hashed sessions,
 HttpOnly/Secure/SameSite cookies, logout, and origin checks for cookie-based
 mutations. Configure `EASYQUERY_PUBLIC_ORIGIN` to the exact HTTPS origin and
 `EASYQUERY_OIDC_ISSUERS` as a JSON object keyed by issuer. Each issuer entry
@@ -72,6 +98,23 @@ persistent across restarts. This is the default and is used by local Compose. Th
 and encrypted connection credentials. The current snapshot limit is 16 MiB per
 result, and the metadata schema defaults each tenant's aggregate result-storage
 quota to 1 GiB.
+
+### Captured-result CSV
+
+`GET /api/organizations/{tenant_id}/queries/{job_id}/export` downloads the
+authorized, unexpired captured snapshot without rerunning SQL. The response
+includes `X-EasyQuery-Result-Truncated` (`true` or `false`) and
+`X-EasyQuery-Result-Expires-At` (ISO 8601). CSV preserves column order and
+duplicate names, uses UTF-8 and standard CSV quoting, represents nested arrays
+and objects as compact JSON, and writes null and empty strings as empty cells.
+Precision-sensitive strings are preserved in the file; spreadsheet software
+may still change them on import.
+
+Like ODN's artifact CSV, values and headers are not modified to prevent
+spreadsheet formulas. A cell starting with `=`, `+`, `-`, `@`, or other
+spreadsheet-specific trigger can be interpreted as a formula. Treat exports
+containing untrusted data as unsafe to open directly in spreadsheet software;
+import as text or use a trusted viewer. CSV is not a lossless typed format.
 
 ### Google Cloud Storage result adapter
 

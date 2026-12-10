@@ -1,0 +1,100 @@
+name: easyquery-ide-preview
+
+services:
+  metadata-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a preview database password}
+      POSTGRES_DB: easyquery
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - metadata-data:/var/lib/postgresql/data
+    networks: [metadata]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d easyquery"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["easyquery-bootstrap-database"]
+    environment:
+      EASYQUERY_PROVISIONING_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_API_DATABASE_PASSWORD: ${EASYQUERY_API_DATABASE_PASSWORD:?Set a password}
+      EASYQUERY_WORKER_DATABASE_PASSWORD: ${EASYQUERY_WORKER_DATABASE_PASSWORD:?Set a password}
+      EASYQUERY_QUEUE_DATABASE_PASSWORD: ${EASYQUERY_QUEUE_DATABASE_PASSWORD:?Set a password}
+      EASYQUERY_PROVISIONER_DATABASE_PASSWORD: ${EASYQUERY_PROVISIONER_DATABASE_PASSWORD:?Set a password}
+      EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD: ${EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD:?Set a password}
+      EASYQUERY_MIGRATIONS_DATABASE_PASSWORD: ${EASYQUERY_MIGRATIONS_DATABASE_PASSWORD:?Set a password}
+    depends_on:
+      metadata-db:
+        condition: service_healthy
+    networks: [metadata]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uvicorn", "easyquery.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      EASYQUERY_DATABASE_URL: postgresql://easyquery_api:${EASYQUERY_API_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_PUBLIC_ORIGIN: ${EASYQUERY_PUBLIC_ORIGIN:?Set the exact HTTPS preview origin}
+      EASYQUERY_ODN_SSO_ORIGIN: ${EASYQUERY_ODN_SSO_ORIGIN:?Set the exact HTTPS ODN origin}
+      EASYQUERY_ODN_SSO_CLIENT_SECRET: ${EASYQUERY_ODN_SSO_CLIENT_SECRET:?Set the shared service credential}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks: [metadata, edge]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  preview:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.preview
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      edge:
+      odn-proxy:
+        aliases: [easyquery-ide-preview]
+    restart: unless-stopped
+
+  provision-member:
+    profiles: ["operator"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    entrypoint: ["easyquery-provision-member"]
+    environment:
+      EASYQUERY_PROVISIONING_DATABASE_URL: postgresql://easyquery_provisioner:${EASYQUERY_PROVISIONER_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks: [metadata]
+
+networks:
+  metadata:
+    internal: true
+  edge:
+  odn-proxy:
+    external: true
+    name: ${ODN_PROXY_NETWORK:-one-data-navigator_default}
+
+volumes:
+  metadata-data:
