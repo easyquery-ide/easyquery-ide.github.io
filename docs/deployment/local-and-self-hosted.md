@@ -25,9 +25,9 @@ The local Compose stack starts:
 5. A disposable sample PostgreSQL **source** database with a read-only test user and local-CA TLS.
 6. An OIDC provider supplied by the operator; a mock provider may be used only for local testing.
 
-The owner requested an initial deployment on the existing ODN server. Google Cloud was previously selected as the managed-hosting target; the server's hosting environment and the eventual managed-service topology have not been verified. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
+The owner requested an initial deployment on the existing ODN server. The protected preview runs on that Google Cloud VM; the eventual managed-service topology has not been verified. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
 
-The owner requested a protected preview at `ide.easyquery.ai` on the existing ODN VM, using ODN identity for Google and Identity Platform password users. A separate cross-host handoff and a production-style preview stack have been implemented and tested locally with synthetic identities, but are **not deployed or validated with real accounts**. DNS resolves to that VM and SSH access has been verified; live routing, TLS and service readiness remain unverified. Do not expose the development stack.
+The protected preview at `ide.easyquery.ai` is deployed on the ODN VM with a separately provisioned administrator. Public TLS, signed-out redirects, the blocked API boundary and ODN health have been checked. The handoff has been tested locally with synthetic identities, but **real-account sign-in and revocation have not yet been verified**. Do not expose the development stack.
 
 ## Protected ODN preview
 
@@ -54,6 +54,34 @@ The following describes the implemented preview, **not a completed production de
 5. Before exposing real data or calling this production-ready, validate TLS, both real account types, browser binding/replay, disabled-user and membership revocation, local logout, unauthorized paths, backups, resource limits and ODN health. A user without IDE membership is refused. Rotating either handoff key invalidates existing tickets; coordinate rotation and reauthentication. The preview has no SQL workspace or AI features and is not the M0–M2 release.
 
 To roll back, remove or disable the `ODN_IDE_HOSTNAME` route in the managed proxy configuration, reload Caddy using the operator's validated procedure, and stop only the isolated preview services. Preserve the metadata volume and secret backups; do not remove ODN services or volumes. Revert the ODN integration through a coordinated release rather than editing only a transient server file.
+
+### Current VM operation and rollback
+
+The current preview release is linked at `/opt/easyquery-ide/current`, with its
+owner-only environment at `/opt/easyquery-ide/shared/preview.env` and its
+organization ID in the same private directory. The ODN release is linked at
+`/opt/odn/current`. The ODN environment has a protected pre-preview backup at
+`/opt/odn/shared/.env.before-ide-84e6734`; preview and ODN credentials must be
+backed up securely together. These files are not a substitute for tested
+off-host backups or a recovery plan.
+
+The rollback images are tagged `odn-api-rollback:cd9b173` and
+`odn-frontend-rollback:cd9b173`; the previous ODN release is
+`/opt/odn/releases/cd9b173`. Before any rollback, verify those artifacts still
+exist and that no later ODN deployment must be preserved. To remove the route,
+switch Caddy to the prior release using its Compose files; to revert the
+identity integration, retag the saved images as `one-data-navigator-api:latest`
+and `one-data-navigator-frontend:prod` and recreate only the prior release's
+`api` and `frontend` services with `--no-deps --no-build`. Point
+`/opt/odn/current` to the prior release. Stop the preview with
+`docker compose --env-file /opt/easyquery-ide/shared/preview.env -f /opt/easyquery-ide/current/compose.preview.yaml stop`;
+do not remove its volume. Verify ODN health after each change.
+
+The standard ODN environment upload replaces its environment file, and its
+full deployment prunes old releases and images. Preserve the IDE settings and
+rollback artifacts before using either operation, and deploy a revision
+containing the coordinated handoff and Caddy route; an older revision removes
+the preview integration.
 
 ## Implemented backend capabilities and configuration
 
