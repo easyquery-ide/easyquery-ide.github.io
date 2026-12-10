@@ -27,7 +27,7 @@ The local Compose stack starts:
 
 The owner requested an initial deployment on the existing ODN server. The protected preview runs on that Google Cloud VM; the eventual managed-service topology has not been verified. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
 
-The protected preview at `ide.easyquery.ai` is deployed on the ODN VM with a separately provisioned administrator. Public TLS, signed-out redirects, the blocked API boundary and ODN health have been checked. The handoff has been tested locally with synthetic identities, but **real-account sign-in and revocation have not yet been verified**. Do not expose the development stack.
+The protected preview at `ide.easyquery.ai` is deployed on the ODN VM with a separately provisioned administrator. Public TLS, signed-out redirects, the blocked API boundary and ODN health have been checked. The authorized administrator confirmed Google sign-in and that IDE logout leaves ODN signed in. Real password-account sign-in and live revocation remain unverified. Do not expose the development stack.
 
 ## Protected ODN preview
 
