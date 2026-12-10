@@ -176,6 +176,14 @@ class QueryView(BaseModel):
     id: UUID
     status: str
     error_code: str | None = None
+    elapsed_ms: int
+
+
+_QUERY_ELAPSED_SQL = (
+    "GREATEST(0, floor(extract(epoch FROM "
+    "((CASE WHEN status IN ('succeeded', 'failed', 'cancelled', 'unknown') "
+    "THEN updated_at ELSE clock_timestamp() END) - created_at)) * 1000))::bigint"
+)
 
 
 class BigQueryProviderStatus(BaseModel):
@@ -1556,7 +1564,7 @@ def submit_query(
                 (str(tenant_id), str(context.user_id)),
             )
             existing = scoped.execute(
-                "SELECT id, connection_id, sql_text, status, error_code "
+                f"SELECT id, connection_id, sql_text, status, error_code, {_QUERY_ELAPSED_SQL} "
                 "FROM easyquery.query_jobs WHERE tenant_id = %s AND owner_id = %s "
                 "AND idempotency_key = %s",
                 (tenant_id, context.user_id, request.idempotency_key),
@@ -1570,7 +1578,12 @@ def submit_query(
                             "message": "Use a new key for a different query request",
                         },
                     )
-                return QueryView(id=existing[0], status=existing[3], error_code=existing[4])
+                return QueryView(
+                    id=existing[0],
+                    status=existing[3],
+                    error_code=existing[4],
+                    elapsed_ms=existing[5],
+                )
             bigquery_state: dict[str, object] = {}
             if dialect == "bigquery":
                 if request.estimate_receipt is None:
@@ -1651,13 +1664,13 @@ def submit_query(
                 )
             job_id = uuid4()
             inserted = scoped.execute(
-                """
+                f"""
                 INSERT INTO easyquery.query_jobs
                     (id, tenant_id, owner_id, connection_id, idempotency_key,
                      sql_text, status, state)
                 VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s)
                 ON CONFLICT (tenant_id, owner_id, idempotency_key) DO NOTHING
-                RETURNING id
+                RETURNING id, {_QUERY_ELAPSED_SQL}
                 """,
                 (
                     job_id,
@@ -1684,7 +1697,7 @@ def submit_query(
                     (tenant_id,),
                 )
                 existing = scoped.execute(
-                    "SELECT id, connection_id, sql_text, status, error_code "
+                    f"SELECT id, connection_id, sql_text, status, error_code, {_QUERY_ELAPSED_SQL} "
                     "FROM easyquery.query_jobs WHERE tenant_id = %s AND owner_id = %s "
                     "AND idempotency_key = %s",
                     (tenant_id, context.user_id, request.idempotency_key),
@@ -1701,7 +1714,12 @@ def submit_query(
                             "message": "Use a new key for a different query request",
                         },
                     )
-                return QueryView(id=existing[0], status=existing[3], error_code=existing[4])
+                return QueryView(
+                    id=existing[0],
+                    status=existing[3],
+                    error_code=existing[4],
+                    elapsed_ms=existing[5],
+                )
             scoped.execute(
                 "INSERT INTO easyquery.job_claim_queue (job_id, tenant_id, owner_id) "
                 "VALUES (%s, %s, %s)",
@@ -1711,7 +1729,7 @@ def submit_query(
         raise HTTPException(
             status_code=403, detail="Active organization membership required"
         ) from None
-    return QueryView(id=job_id, status="queued")
+    return QueryView(id=job_id, status="queued", elapsed_ms=inserted[1])
 
 
 @app.get(
@@ -1728,7 +1746,7 @@ def get_query(
     try:
         with tenant_transaction(conn, context) as scoped:
             row = scoped.execute(
-                "SELECT id, status, error_code FROM easyquery.query_jobs "
+                f"SELECT id, status, error_code, {_QUERY_ELAPSED_SQL} FROM easyquery.query_jobs "
                 "WHERE tenant_id = %s AND id = %s",
                 (tenant_id, job_id),
             ).fetchone()
@@ -1738,7 +1756,7 @@ def get_query(
         ) from None
     if row is None:
         raise HTTPException(status_code=404, detail="Query job not found")
-    return QueryView(id=row[0], status=row[1], error_code=row[2])
+    return QueryView(id=row[0], status=row[1], error_code=row[2], elapsed_ms=row[3])
 
 
 @app.get(
@@ -2033,8 +2051,15 @@ def cancel_query(
                     "WHERE tenant_id = %s AND id = %s",
                     (tenant_id, job_id),
                 )
+            elapsed = scoped.execute(
+                f"SELECT {_QUERY_ELAPSED_SQL} FROM easyquery.query_jobs "
+                "WHERE tenant_id = %s AND id = %s",
+                (tenant_id, job_id),
+            ).fetchone()
+            if elapsed is None:
+                raise HTTPException(status_code=404, detail="Query job not found")
     except TenantAccessDenied:
         raise HTTPException(
             status_code=403, detail="Active organization membership required"
         ) from None
-    return QueryView(id=job_id, status=status, error_code=error_code)
+    return QueryView(id=job_id, status=status, error_code=error_code, elapsed_ms=elapsed[0])

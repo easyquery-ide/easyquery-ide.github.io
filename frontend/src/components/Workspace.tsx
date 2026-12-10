@@ -10,7 +10,7 @@ type Connection = {
   dialect: 'postgres' | 'bigquery'
   can_manage: boolean
 }
-type Job = { id: string; status: string; error_code: string | null }
+type Job = { id: string; status: string; error_code: string | null; elapsed_ms?: number }
 type ProviderStatus = { job_id: string; status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' }
 type Estimate = { bytes_processed: number | null; maximum_bytes_billed: number; confirmation_required: boolean; receipt: string | null }
 type Approval = { sql: string; connectionId: string; estimate: Estimate; receipt: string }
@@ -627,14 +627,21 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
         )}
       </aside>
       <div className="workspace-main">
-        <div className="workspace-toolbar">
-          <h2>SQL editor</h2>
-          <button type="button" disabled={!connection || !runText.trim() || active || submitting || estimating || checkingProvider || managingConnection || saving || !!approval} onClick={() => void run(runText)}>
+        <div className="workbench-heading">
+          <h1>SQL workbench</h1>
+          <span>{openFile ? `${openFile.name}.sql${dirty ? ' · Unsaved changes' : ''}` : 'Untitled query'}</span>
+        </div>
+        <div className="editor-toolbar" role="toolbar" aria-label="SQL editor">
+          <span className="editor-connection">
+            {connection ? (connection.dialect === 'postgres' ? 'PostgreSQL' : 'BigQuery') : 'No connection'}
+            {connection && <span>{connection.name}</span>}
+          </span>
+          <button className="run-button" type="button" disabled={!connection || !runText.trim() || active || submitting || estimating || checkingProvider || managingConnection || saving || !!approval} onClick={() => void run(runText)}>
             {estimating ? 'Estimating…' : submitting ? 'Submitting…' : selectedSql ? 'Run selection' : 'Run SQL'}
+            <kbd aria-hidden="true">⌘↵</kbd>
           </button>
           {active && <button type="button" disabled={cancelling || job?.status === 'cancel_requested'} onClick={() => void cancel()}>Cancel query</button>}
         </div>
-        <p id="editor-help">Select text to run only the selection. Ctrl/⌘+Enter runs the selection or the full editor. Only read-only SQL is permitted.</p>
         {approval && (
           <section aria-label="Confirm BigQuery scan">
             <p>Estimated scan: {approval.estimate.bytes_processed?.toLocaleString()} bytes. Estimates may understate the actual scan. Maximum billed: {approval.estimate.maximum_bytes_billed.toLocaleString()} bytes. Provider pricing applies.</p>
@@ -647,6 +654,11 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
           <SqlEditor value={sql} onChange={updateSql} dialect={connection?.dialect ?? openFile?.dialect ?? 'postgres'} schema={catalogOpen && catalogSchema?.key === catalogKey ? catalogSchema.schema ?? undefined : undefined} onStatus={updateEditorStatus} readOnly={estimating}
             onRun={(selection) => void run(selection || sql)} describedBy="editor-help" />
         )}
+        <div className="editor-status">
+          <span>{editorStatus ? `Ln ${editorStatus.line}, Col ${editorStatus.col} · ${editorStatus.lines} ${editorStatus.lines === 1 ? 'line' : 'lines'} · ${editorStatus.chars} chars` : 'SQL editor'}</span>
+          <span>Read-only · Ctrl/⌘+Enter to run</span>
+        </div>
+        <p id="editor-help">Select text to run only the selection. Ctrl/⌘+Enter runs the selection or the full editor. Only read-only SQL is permitted.</p>
         {error && <p role="alert" className="workspace-error">{error}</p>}
         {pollError && <p role="alert" className="workspace-error">{pollError}</p>}
         <section className="workspace-results" aria-label="Query results">
@@ -656,6 +668,9 @@ export default function Workspace({ tenantId, onDirtyChange }: { tenantId: strin
           </div>
           {!job && <p>Run a query to see its results.</p>}
           {job && <p role="status">Status: {job.status}{job.error_code ? ` (${job.error_code})` : ''}</p>}
+          {job && typeof job.elapsed_ms === 'number' && (
+            <p>Elapsed since submission: {(job.elapsed_ms / 1000).toFixed(1)} s (includes queue time{job.status === 'unknown' ? '; measured until the outcome became unknown' : ''}).</p>
+          )}
           {job?.status === 'unknown' && <p>The execution outcome is unknown. Check the source before deciding whether to run it again.</p>}
           {job?.status === 'unknown' && jobDialect === 'bigquery' && (
             <>

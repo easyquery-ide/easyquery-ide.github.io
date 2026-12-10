@@ -57,17 +57,11 @@ function App() {
 
   return (
     <main className={workspaceEnabled && view.kind === 'ready' ? 'app-workspace' : undefined}>
-      <p className="eyebrow">EasyQuery</p>
-      <h1>{workspaceEnabled ? 'Database IDE' : 'Database IDE preview'}</h1>
-      {!workspaceEnabled && <p>The SQL workspace is still under development. Connections, query execution, and AI assistance are not available in this preview.</p>}
-      {view.kind === 'loading' && <p>Checking your session…</p>}
-      {view.kind === 'signed-out' && <p><a href="/auth/odn/start">Sign in with EasyQuery</a></p>}
-      {view.kind === 'error' && <p className="note" role="alert">{view.message}</p>}
-      {view.kind === 'ready' && (
-        <section>
-          <p>Signed in as {view.session.name || view.session.email || 'EasyQuery user'}.</p>
-          {!workspaceEnabled && <h2>IDE organizations</h2>}
-          {view.organizations.length && workspaceEnabled ? (
+      {workspaceEnabled && view.kind === 'ready' ? (
+        <header className="app-header">
+          <div className="app-brand"><span className="app-brand-mark" aria-hidden="true" />EasyQuery <span>IDE</span></div>
+          <div className="app-account">
+            <span>Signed in as {view.session.name || view.session.email || 'EasyQuery user'}</span>
             <label>IDE organization
               <select value={organizationId} onChange={(event) => {
                 if (workspaceDirty && !window.confirm('Discard unsaved SQL changes and switch organizations?')) return
@@ -77,10 +71,24 @@ function App() {
                 {view.organizations.map((org) => <option key={org.id} value={org.id}>{org.name} ({org.role})</option>)}
               </select>
             </label>
-          ) : view.organizations.length ? (
+            <button type="button" onClick={() => void logout()}>Sign out of the IDE</button>
+          </div>
+        </header>
+      ) : (
+        <><p className="eyebrow">EasyQuery</p><h1>{workspaceEnabled ? 'Database IDE' : 'Database IDE preview'}</h1></>
+      )}
+      {!workspaceEnabled && <p>The SQL workspace is still under development. Connections, query execution, and AI assistance are not available in this preview.</p>}
+      {view.kind === 'loading' && <p>Checking your session…</p>}
+      {view.kind === 'signed-out' && <p><a href="/auth/odn/start">Sign in with EasyQuery</a></p>}
+      {view.kind === 'error' && <p className="note" role="alert">{view.message}</p>}
+      {view.kind === 'ready' && (
+        <section className={workspaceEnabled ? 'app-content' : undefined}>
+          {!workspaceEnabled && <p>Signed in as {view.session.name || view.session.email || 'EasyQuery user'}.</p>}
+          {!workspaceEnabled && <h2>IDE organizations</h2>}
+          {!workspaceEnabled && view.organizations.length ? (
             <ul>{view.organizations.map((org) => <li key={org.id}>{org.name} ({org.role})</li>)}</ul>
-          ) : <p>No IDE organization membership is provisioned.</p>}
-          <button type="button" onClick={() => void logout()}>Sign out of the IDE</button>
+          ) : !view.organizations.length ? <p>No IDE organization membership is provisioned.</p> : null}
+          {!workspaceEnabled && <button type="button" onClick={() => void logout()}>Sign out of the IDE</button>}
           {logoutError && <p role="alert">{logoutError}</p>}
           {workspaceEnabled && organizationId && (
             <Suspense fallback={<p>Loading workspace…</p>}>

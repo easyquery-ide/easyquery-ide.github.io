@@ -1,0 +1,121 @@
+services:
+  bootstrap:
+    image: easyquery-ide-workspace-backend:local
+
+  api:
+    image: easyquery-ide-workspace-backend:local
+    cpus: 1.0
+    mem_limit: 768m
+    pids_limit: 256
+    environment:
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Set the workspace encryption keys}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Set the active workspace key}
+      EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: ${EASYQUERY_ALLOWED_DATABASE_ENDPOINTS:-}
+      EASYQUERY_ALLOWED_DATABASE_CIDRS: ${EASYQUERY_ALLOWED_DATABASE_CIDRS:-}
+      PGSSLROOTCERT: ${EASYQUERY_SOURCE_CA_PATH:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - result-data:/var/lib/easyquery/results
+    extra_hosts:
+      - "easyquery.ai:172.30.251.254"
+      - "oauth2.googleapis.com:172.30.251.254"
+      - "bigquery.googleapis.com:172.30.251.254"
+      - "${EASYQUERY_POSTGRES_EGRESS_HOST:-disabled.invalid}:172.30.251.254"
+    networks: !override
+      metadata:
+      workspace-private:
+        aliases: [easyquery-workspace-api]
+    depends_on:
+      provider-egress:
+        condition: service_started
+
+  worker:
+    image: easyquery-ide-workspace-backend:local
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 256
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "easyquery.worker"]
+    environment:
+      EASYQUERY_DATABASE_URL: postgresql://easyquery_worker:${EASYQUERY_WORKER_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_QUEUE_DATABASE_URL: postgresql://easyquery_worker_queue:${EASYQUERY_QUEUE_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Set the workspace encryption keys}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Set the active workspace key}
+      EASYQUERY_ALLOWED_DATABASE_ENDPOINTS: ${EASYQUERY_ALLOWED_DATABASE_ENDPOINTS:-}
+      EASYQUERY_ALLOWED_DATABASE_CIDRS: ${EASYQUERY_ALLOWED_DATABASE_CIDRS:-}
+      PGSSLROOTCERT: ${EASYQUERY_SOURCE_CA_PATH:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - result-data:/var/lib/easyquery/results
+    extra_hosts:
+      - "easyquery.ai:172.30.251.254"
+      - "oauth2.googleapis.com:172.30.251.254"
+      - "bigquery.googleapis.com:172.30.251.254"
+      - "${EASYQUERY_POSTGRES_EGRESS_HOST:-disabled.invalid}:172.30.251.254"
+    networks: [metadata, workspace-private]
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      provider-egress:
+        condition: service_started
+    restart: unless-stopped
+
+  preview:
+    image: easyquery-ide-workspace-frontend:local
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
+    build:
+      args:
+        VITE_ENABLE_WORKSPACE: "true"
+    volumes:
+      - ./frontend/workspace.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: !override
+      workspace-private:
+      odn-proxy:
+        aliases: [easyquery-ide-preview]
+
+  provider-egress:
+    image: easyquery-ide-workspace-frontend:local
+    entrypoint: ["nginx"]
+    command: ["-c", "/etc/nginx/provider-egress.conf", "-g", "daemon off;"]
+    cpus: 0.25
+    mem_limit: 128m
+    pids_limit: 64
+    volumes:
+      - ./frontend/provider-egress.nginx.conf:/etc/nginx/provider-egress.conf:ro
+      - ${EASYQUERY_POSTGRES_EGRESS_CONFIG:-./frontend/postgres-egress.disabled.conf}:/etc/nginx/postgres-egress.conf:ro
+    networks:
+      workspace-private:
+        ipv4_address: 172.30.251.254
+      provider-egress:
+    restart: unless-stopped
+
+  cleanup-results:
+    profiles: ["maintenance"]
+    image: easyquery-ide-workspace-backend:local
+    command: ["easyquery-cleanup-results"]
+    environment:
+      EASYQUERY_RESULT_MAINTENANCE_DATABASE_URL: postgresql://easyquery_result_maintenance:${EASYQUERY_RESULT_MAINTENANCE_DATABASE_PASSWORD}@metadata-db:5432/easyquery
+      EASYQUERY_RESULT_DIR: /var/lib/easyquery/results
+      EASYQUERY_SECRET_KEYS: ${EASYQUERY_SECRET_KEYS:?Set the workspace encryption keys}
+      EASYQUERY_ACTIVE_SECRET_KEY_ID: ${EASYQUERY_ACTIVE_SECRET_KEY_ID:?Set the active workspace key}
+    volumes:
+      - result-data:/var/lib/easyquery/results
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks: [metadata]
+
+volumes:
+  result-data:
+
+networks:
+  workspace-private:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.251.0/24
+  provider-egress:

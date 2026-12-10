@@ -1,6 +1,6 @@
 # Local and self-hosted deployment guide
 
-Status: **local development Compose stack implemented; not a self-hosting or production installation guide**. The [README](../../README.md#early-development) describes the local stack. The IDE, production identity onboarding, managed deployment and production operations do not exist yet. Do not use ODN commands or credentials as substitutes.
+Status: **local development stack and restricted workspace preview implemented; not a production installation guide**. The [README](../../README.md#early-development) describes the local stack. General-purpose managed onboarding, self-hosting and production operations remain incomplete.
 
 See the [architecture](../arch/easyquery-ide-architecture.md) for tenant isolation, supported databases and security boundaries.
 
@@ -27,7 +27,7 @@ The local Compose stack starts:
 
 The owner requested an initial deployment on the existing ODN server. The protected preview runs on that Google Cloud VM; the eventual managed-service topology has not been verified. The backend has Google Cloud KMS and Cloud Storage adapters, but Cloud Run, Cloud SQL, Cloud Storage permissions/operations, and the production OIDC provider have not been validated as a deployment. Self-hosters may use Google Cloud KMS where Application Default Credentials are available or provision a local master key. A single-machine deployment is suitable for evaluation, but it does not provide high availability; backups and recovery remain the operator's responsibility.
 
-The protected preview at `ide.easyquery.ai` is deployed on the ODN VM with a separately provisioned administrator. Public TLS, signed-out redirects, the blocked API boundary and ODN health have been checked. The authorized administrator confirmed Google sign-in and that IDE logout leaves ODN signed in. Real password-account sign-in and live revocation remain unverified. Do not expose the development stack.
+The experimental workspace at `ide.easyquery.ai` runs on the ODN VM for separately provisioned members. Google and password-account sign-in have been verified; the latter also browsed and queried an approved PostgreSQL source. Live revocation, BigQuery execution on this deployment, off-host recovery and general production readiness remain unverified. Do not expose the development stack.
 
 ## Protected ODN preview
 
@@ -37,7 +37,7 @@ The preview requires at least one separately provisioned active IDE membership. 
 
 ### Configuration and provisioning
 
-The following describes the implemented preview, **not a completed production deployment**. Install and test the coordinated ODN API, frontend, Compose and Caddy changes before enabling the route. Obtain the two UUIDs from the signed-in ODN user's `/api/odn/me` response. Provision users only with their authorization; do not copy credentials or bearer tokens.
+The following describes the initial sign-in-only preview, **not a completed production deployment**. Install and test the coordinated ODN API, frontend, Compose and Caddy changes before enabling the route. Obtain the two UUIDs from the signed-in ODN user's `/api/odn/me` response. Provision users only with their authorization; do not copy credentials or bearer tokens without authorization.
 
 1. In ODN, set `ODN_IDE_CALLBACK_URL` to the exact IDE HTTPS URL ending in `/auth/odn/callback`, `ODN_IDE_SSO_TICKET_KEY` to a new 32-byte random key encoded as 64 hex characters, and `ODN_IDE_SSO_CLIENT_SECRET` to a different, random base64url service credential of at least 32 characters. Neither key is the ODN session secret. Keep both in the operator's secret store and restrict access.
 2. In a separate, owner-only preview environment file, set `EASYQUERY_PUBLIC_ORIGIN` to the exact IDE HTTPS origin, `EASYQUERY_ODN_SSO_ORIGIN` to the exact ODN HTTPS origin, and `EASYQUERY_ODN_SSO_CLIENT_SECRET` to the same service credential. Set `POSTGRES_PASSWORD` and all six `EASYQUERY_*_DATABASE_PASSWORD` values required by [`compose.preview.yaml`](../../compose.preview.yaml) to independent random URL-safe passwords of at least 32 characters. Back up these settings securely.
@@ -57,14 +57,17 @@ To roll back, remove or disable the `ODN_IDE_HOSTNAME` route in the managed prox
 
 ### Current VM operation and rollback
 
-The current preview release is linked at `/opt/easyquery-ide/current`, with its
-owner-only environment at `/opt/easyquery-ide/shared/preview.env` and its
-organization ID in the same private directory. The ODN release is linked at
+The current workspace release is linked at `/opt/easyquery-ide/current`, with
+its owner-only environment at `/opt/easyquery-ide/shared/workspace.env`. The
+prior sign-in-only release is `/opt/easyquery-ide/releases/510b524`, with
+its owner-only environment at `/opt/easyquery-ide/shared/preview.env`. The ODN release is linked at
 `/opt/odn/current`. The ODN environment has a protected pre-preview backup at
 `/opt/odn/shared/.env.before-ide-84e6734`; preview and ODN credentials must be
 backed up securely together. These files are not a substitute for tested
 off-host backups or a recovery plan.
 
+The following ODN rollback notes predate the workspace. For an IDE-only
+rollback, use the workspace instructions below and do not revert ODN.
 The rollback images are tagged `odn-api-rollback:cd9b173` and
 `odn-frontend-rollback:cd9b173`; the previous ODN release is
 `/opt/odn/releases/cd9b173`. Before any rollback, verify those artifacts still
@@ -82,6 +85,68 @@ full deployment prunes old releases and images. Preserve the IDE settings and
 rollback artifacts before using either operation, and deploy a revision
 containing the coordinated handoff and Caddy route; an older revision removes
 the preview integration.
+
+### Experimental workspace candidate
+
+`compose.workspace.yaml` is an opt-in override for the protected preview, not
+a general-purpose multi-tenant production deployment. It exposes the workspace
+only to provisioned members, runs a bounded worker, and stores encrypted
+results in a separate persistent volume. The API and worker use internal
+networks; a separate proxy permits TLS only to the configured ODN and Google
+endpoints. PostgreSQL requires an additional operator-configured TCP route.
+The default PostgreSQL route is disabled. Neither this proxy nor the example
+network replaces host firewall and cloud network policy.
+
+Before enabling it, restore-test a private metadata backup, preserve the
+preview images, environment and metadata volume, and securely back up an
+independently generated workspace encryption key. The same key ring protects
+credentials and results; losing it makes both unreadable. Set
+`EASYQUERY_SECRET_KEYS` and `EASYQUERY_ACTIVE_SECRET_KEY_ID` in a private
+environment file. Confirm that the fixed `172.30.251.0/24` private subnet does
+not overlap existing networks. Schedule `cleanup-results` under its maintenance
+profile and monitor failed jobs, capacity and backups. There is no automatic
+result cleanup schedule in this override.
+
+For PostgreSQL, set `EASYQUERY_POSTGRES_EGRESS_HOST` and
+`EASYQUERY_ALLOWED_DATABASE_ENDPOINTS` to the exact approved hostname and port,
+and set `EASYQUERY_ALLOWED_DATABASE_CIDRS` to `172.30.251.254/32`. Supply
+`EASYQUERY_POSTGRES_EGRESS_CONFIG` as an operator-owned Nginx stream
+configuration that forwards the PostgreSQL port to an independently verified,
+fixed public address and port. The unprivileged proxy must be able to read it.
+The proxy preserves the original hostname for `verify-full` TLS; do not use
+this address mapping for unapproved hosts or weaken certificate validation.
+Monitor source DNS and revalidate the destination and certificate before
+updating the pinned route. To trust a private or provider CA, mount its bundle
+read-only into **both** API and worker using an additional Compose override,
+and set `EASYQUERY_SOURCE_CA_PATH` to that in-container path.
+
+The proxy only supports this one configured PostgreSQL hostname; changing or
+adding sources requires an operator-reviewed network configuration. BigQuery
+uses only explicitly configured service-account credentials; set an
+organization byte cap before enabling queries. The cap is per job, not a
+cumulative monetary budget. Independently enforce or monitor cloud spending.
+The proxy and workspace must be tested with actual source TLS, identity,
+membership, unauthorized requests and network-denial checks before exposure.
+
+For rollback, disable the `easyquery-results-cleanup.timer`, restore the
+original preview Compose configuration and saved images, then recreate only the
+IDE API and preview; stop the IDE worker and egress proxy. On the current VM,
+the timer runs hourly and its service has been tested. Preserve the metadata
+and result volumes, new key ring and
+backups. Migrations `0007`–`0009` are not reversed by switching images; test
+old-preview compatibility before rollback, and restore the metadata backup only
+with an explicit recovery plan that accounts for subsequent changes. Never
+stop or replace ODN services as part of this rollback.
+
+On the current VM, the private pre-workspace metadata backup was restored in
+an isolated database and the migrations were rehearsed against that copy.
+The current metadata, including the imported connection, also has a separately
+restore-tested local backup. Neither is an off-host disaster-recovery strategy. The live
+workspace uses an operator-pinned PostgreSQL route, verified RDS CA, and a
+1 GB per-job BigQuery cap for the existing organizations. A password-account
+user signed in and ran read-only PostgreSQL queries through the browser.
+Live BigQuery execution, cumulative spend enforcement, source DNS monitoring,
+off-host backups and general tenant onboarding remain open.
 
 ## Implemented backend capabilities and configuration
 
@@ -293,6 +358,10 @@ and delete unused connections. Deletion is blocked while any user's query
 history references the connection, including history hidden from the owner.
 There is currently no job-history deletion workflow, so such a connection may
 remain undeletable. This workspace is not enabled in the restricted public preview.
+The results panel shows elapsed time from job creation, including queue and
+result-publication time; it is not the database's execution duration. It stops
+at the IDE's terminal status, or when the outcome becomes unknown, and does not
+measure any provider work that might continue afterward.
 
 The result volume must be owned by the runtime user and private (mode `0700`).
 New Compose volumes inherit these permissions from the image. An existing

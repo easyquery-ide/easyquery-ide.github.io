@@ -44,6 +44,7 @@ GRANT EXECUTE ON FUNCTION
 
 -- The isolated BYPASSRLS role is used only by the TTL cleanup command.
 GRANT SELECT, DELETE ON easyquery.result_snapshots TO easyquery_result_maintenance;
+GRANT UPDATE (expires_at) ON easyquery.result_snapshots TO easyquery_result_maintenance;
 GRANT SELECT, UPDATE ON easyquery.tenant_usage TO easyquery_result_maintenance;
 GRANT UPDATE (result_bytes, updated_at) ON easyquery.tenant_usage
     TO easyquery_result_maintenance;

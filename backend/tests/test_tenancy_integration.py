@@ -1498,6 +1498,87 @@ def test_connection_api_encrypts_and_never_returns_credentials(
     )
 
 
+def test_query_elapsed_time_tracks_queue_and_freezes_at_terminal_state(
+    database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+) -> None:
+    owner, _, app_dsn = database
+    identity = VerifiedToken(
+        issuer="https://id.example",
+        subject="timing-user",
+        external_id="",
+        email=None,
+        email_verified=False,
+        name=None,
+    )
+    tenant_id, connection_id, job_id = (uuid4() for _ in range(3))
+    user_id = internal_user_id(identity)
+    owner.execute("INSERT INTO easyquery.organizations VALUES (%s, 'test')", (tenant_id,))
+    owner.execute(
+        "INSERT INTO easyquery.memberships (tenant_id, user_id, role) VALUES (%s, %s, 'member')",
+        (tenant_id, user_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.connection_profiles "
+        "(id, tenant_id, owner_id, name, dialect, host, port, username) "
+        "VALUES (%s, %s, %s, 'test', 'postgres', 'example.test', 5432, 'readonly')",
+        (connection_id, tenant_id, user_id),
+    )
+    owner.execute(
+        "INSERT INTO easyquery.query_jobs "
+        "(id, tenant_id, owner_id, connection_id, idempotency_key, sql_text, status, created_at) "
+        "VALUES (%s, %s, %s, %s, 'timing', 'SELECT 1', 'queued', "
+        "clock_timestamp() - interval '20 seconds')",
+        (job_id, tenant_id, user_id, connection_id),
+    )
+    pool = ConnectionPool(conninfo=app_dsn, min_size=1, max_size=1, open=False)
+    pool.open(wait=True, timeout=10)
+
+    def pooled_connection() -> Iterator[psycopg.Connection[Any]]:
+        with pool.connection() as conn:
+            yield conn
+
+    app.dependency_overrides[require_identity] = lambda: identity
+    app.dependency_overrides[database_connection] = pooled_connection
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            base = f"/api/organizations/{tenant_id}/queries"
+            active = await client.get(f"{base}/{job_id}")
+            assert active.status_code == 200
+            assert 20_000 <= active.json()["elapsed_ms"] < 30_000
+            cancelled = await client.post(f"{base}/{job_id}/cancel")
+            assert cancelled.status_code == 200
+            elapsed = cancelled.json()["elapsed_ms"]
+            assert elapsed >= active.json()["elapsed_ms"]
+            assert (await client.get(f"{base}/{job_id}")).json()["elapsed_ms"] == elapsed
+            replay = await client.post(
+                base,
+                json={
+                    "connection_id": str(connection_id),
+                    "sql": "SELECT 1",
+                    "idempotency_key": "timing",
+                },
+            )
+            assert replay.status_code == 202
+            assert replay.json()["elapsed_ms"] == elapsed
+            owner.execute(
+                "UPDATE easyquery.query_jobs SET status = 'unknown', "
+                "created_at = '2001-01-01 00:00:00+00', "
+                "updated_at = '2001-01-01 00:00:10.5+00' WHERE id = %s",
+                (job_id,),
+            )
+            unknown = await client.get(f"{base}/{job_id}")
+            assert unknown.json()["elapsed_ms"] == 10_500
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        app.dependency_overrides.clear()
+        pool.close()
+
+
 def test_connection_deletion_preserves_other_users_jobs(
     database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
 ) -> None:
@@ -2466,6 +2547,7 @@ def test_oidc_browser_login_uses_pkce_nonce_and_revocable_sessions(
 
 def test_database_role_bootstrap_uses_least_privilege(
     database: tuple[psycopg.Connection[Any], psycopg.Connection[Any], str],
+    tmp_path: Path,
 ) -> None:
     owner, _, _ = database
     names = list(ROLE_PASSWORD_ENV)
@@ -2529,6 +2611,19 @@ def test_database_role_bootstrap_uses_least_privilege(
         )
         with psycopg.connect(api_dsn) as api:
             assert api.execute("SELECT current_user").fetchone() == ("easyquery_api",)
+        maintenance_dsn = make_conninfo(
+            os.environ["EASYQUERY_TEST_DATABASE_URL"],
+            user="easyquery_result_maintenance",
+            password=passwords["easyquery_result_maintenance"],
+        )
+        store = FileResultStore(
+            tmp_path / "results",
+            {"test-key": LocalKeyEncryptionKey("test-key", bytes(range(32)))},
+            "test-key",
+            4096,
+        )
+        with psycopg.connect(maintenance_dsn, autocommit=True) as maintenance:
+            assert cleanup_expired_snapshots(maintenance, store) == 0
         provisioner_dsn = make_conninfo(
             os.environ["EASYQUERY_TEST_DATABASE_URL"],
             user="easyquery_provisioner",

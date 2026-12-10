@@ -1,5 +1,7 @@
 FROM node:24-alpine AS build
 WORKDIR /app
+ARG VITE_ENABLE_WORKSPACE=false
+ENV VITE_ENABLE_WORKSPACE=${VITE_ENABLE_WORKSPACE}
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend ./

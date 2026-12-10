@@ -11,6 +11,24 @@ async function setup(page: Page) {
   await page.route('**/api/organizations/org-1/saved-queries', (route) => route.fulfill({ json: [] }))
 }
 
+test('keeps the workbench usable on desktop and narrow screens', async ({ page }) => {
+  await setup(page)
+  await page.setViewportSize({ width: 1200, height: 800 })
+  await page.goto('/')
+  const sidebar = page.locator('.workspace-sidebar')
+  const editor = page.getByRole('textbox', { name: 'SQL editor' })
+  await expect(page.getByRole('heading', { name: 'SQL workbench' })).toBeVisible()
+  await expect(editor).toBeVisible()
+  const desktopSidebar = await sidebar.boundingBox()
+  const desktopEditor = await editor.boundingBox()
+  expect(desktopSidebar && desktopEditor && desktopSidebar.x + desktopSidebar.width).toBeLessThanOrEqual(desktopEditor!.x)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const mobileSidebar = await sidebar.boundingBox()
+  const mobileEditor = await editor.boundingBox()
+  expect(mobileSidebar && mobileEditor && mobileSidebar.y + mobileSidebar.height).toBeLessThanOrEqual(mobileEditor!.y)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
 test('browses catalog lazily with pagination and column details', async ({ page }) => {
   await setup(page)
   const requests: string[] = []
@@ -185,7 +203,7 @@ test('runs selected SQL and pages captured results without rerunning the query',
     await route.fulfill({ status: 202, json: { id: 'job-1', status: 'queued', error_code: null } })
   })
   await page.route('**/api/organizations/org-1/queries/job-1', (route) => route.fulfill({
-    json: { id: 'job-1', status: 'succeeded', error_code: null },
+    json: { id: 'job-1', status: 'succeeded', error_code: null, elapsed_ms: 12345 },
   }))
   await page.route('**/api/organizations/org-1/queries/job-1/rows?**', (route) => {
     const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
@@ -195,6 +213,11 @@ test('runs selected SQL and pages captured results without rerunning the query',
       offset, row_count: 101, truncated: true, has_more: offset === 0,
     } })
   })
+  await page.route('**/api/organizations/org-1/queries/job-1/export', (route) => route.fulfill({
+    contentType: 'text/csv',
+    headers: { 'Content-Disposition': 'attachment; filename="result.csv"' },
+    body: 'value,value\n12345678901234567890,\n',
+  }))
 
   await page.goto('/')
   const editor = page.getByRole('textbox', { name: 'SQL editor' })
@@ -203,6 +226,7 @@ test('runs selected SQL and pages captured results without rerunning the query',
   await editor.press('Shift+End')
   await page.getByRole('button', { name: 'Run selection' }).click()
   await expect(page.getByText('12345678901234567890')).toBeVisible()
+  await expect(page.getByText('Elapsed since submission: 12.3 s (includes queue time).')).toBeVisible()
   expect(submissions.map((item) => item.sql)).toEqual(['SELECT 1;'])
   await expect(page.getByRole('columnheader', { name: 'value' })).toHaveCount(2)
   await expect(page.getByText('partial result (limit reached)', { exact: false })).toBeVisible()
@@ -211,7 +235,60 @@ test('runs selected SQL and pages captured results without rerunning the query',
   )
   await page.getByRole('button', { name: 'Next' }).click()
   await expect(page.getByText('second page')).toBeVisible()
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('link', { name: 'Download CSV' }).click()
+  expect((await downloadPromise).suggestedFilename()).toBe('result.csv')
   expect(submissions).toHaveLength(1)
+})
+
+test('pages a large captured result without executing SQL again', async ({ page }) => {
+  await setup(page)
+  let submissions = 0
+  await page.route('**/api/organizations/org-1/queries', (route) => {
+    submissions++
+    return route.fulfill({ status: 202, json: { id: 'large-job', status: 'succeeded', error_code: null, elapsed_ms: 100 } })
+  })
+  await page.route('**/api/organizations/org-1/queries/large-job/rows?**', (route) => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
+    const length = Math.min(100, 250 - offset)
+    return route.fulfill({ json: {
+      schema: [{ name: 'row_number', type: 'int64' }],
+      rows: Array.from({ length }, (_, index) => [String(offset + index + 1)]),
+      offset, row_count: 250, truncated: false, has_more: offset + length < 250,
+    } })
+  })
+  await page.goto('/')
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill('SELECT 1')
+  await page.getByRole('button', { name: 'Run SQL' }).click()
+  await expect(page.getByText('Rows 1–100')).toBeVisible()
+  await expect(page.getByRole('row')).toHaveCount(101)
+  await page.getByRole('button', { name: 'Next' }).click()
+  await expect(page.getByText('Rows 101–200')).toBeVisible()
+  await page.getByRole('button', { name: 'Next' }).click()
+  await expect(page.getByText('Rows 201–250')).toBeVisible()
+  await expect(page.getByRole('row')).toHaveCount(51)
+  await expect(page.getByRole('button', { name: 'Next' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Previous' }).click()
+  await expect(page.getByText('Rows 101–200')).toBeVisible()
+  expect(submissions).toBe(1)
+})
+
+test('shows failed job status without requesting rows or exposing export', async ({ page }) => {
+  await setup(page)
+  let rowsRequested = false
+  await page.route('**/api/organizations/org-1/queries', (route) => route.fulfill({
+    status: 202, json: { id: 'failed-job', status: 'failed', error_code: 'query_timeout', elapsed_ms: 3000 },
+  }))
+  await page.route('**/api/organizations/org-1/queries/failed-job/rows?**', (route) => {
+    rowsRequested = true
+    return route.fulfill({ status: 500 })
+  })
+  await page.goto('/')
+  await page.getByRole('textbox', { name: 'SQL editor' }).fill('SELECT 1')
+  await page.getByRole('button', { name: 'Run SQL' }).click()
+  await expect(page.getByRole('status')).toContainText('failed (query_timeout)')
+  await expect(page.getByRole('link', { name: 'Download CSV' })).toHaveCount(0)
+  expect(rowsRequested).toBe(false)
 })
 
 test('retries an interrupted submission with the same idempotency key', async ({ page }) => {
@@ -472,7 +549,7 @@ test('checks an uncertain BigQuery job without resubmitting SQL', async ({ page 
   let submissions = 0
   await page.route('**/api/organizations/org-1/queries', (route) => {
     submissions++
-    return route.fulfill({ status: 202, json: { id: 'job-1', status: 'unknown', error_code: 'execution_outcome_unknown' } })
+    return route.fulfill({ status: 202, json: { id: 'job-1', status: 'unknown', error_code: 'execution_outcome_unknown', elapsed_ms: 5000 } })
   })
   await page.route('**/api/organizations/org-1/queries/job-1/provider-status', (route) => route.fulfill({
     json: { job_id: 'easyquery_example', status: 'succeeded' },
@@ -480,6 +557,7 @@ test('checks an uncertain BigQuery job without resubmitting SQL', async ({ page 
   await page.goto('/')
   await page.getByRole('textbox', { name: 'SQL editor' }).fill('SELECT 1')
   await page.getByRole('button', { name: 'Run SQL' }).click()
+  await expect(page.getByText('Elapsed since submission: 5.0 s (includes queue time; measured until the outcome became unknown).')).toBeVisible()
   await page.getByRole('button', { name: 'Check BigQuery job' }).click()
   await expect(page.getByText('BigQuery job easyquery_example: succeeded.', { exact: false })).toBeVisible()
   await expect(page.getByText('This does not restore captured results', { exact: false })).toBeVisible()
